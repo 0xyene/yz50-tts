@@ -14,7 +14,19 @@ for f in ('common.py', 'model.py', 'numbers.py'):
 MODEL_REPO = os.environ.get('MODEL_REPO', 'oxyene/yz50-tts')
 CKPT_FILE = os.environ.get('CKPT_FILE', 'finetune_c_step01500.pt')
 MAX_CHARS, MAX_SECONDS, TEMP, TOP_K = 200, 12, 0.8, 80
-torch.set_num_threads(os.cpu_count() or 2)
+def _cpus():
+    # konteyner kotası: os.cpu_count() sunucunun tüm çekirdeklerini sayar, fazla thread yavaşlatır
+    for q, p in (('/sys/fs/cgroup/cpu.max', None), ('/sys/fs/cgroup/cpu/cpu.cfs_quota_us', '/sys/fs/cgroup/cpu/cpu.cfs_period_us')):
+        try:
+            v = open(q).read().split()
+            quota, period = (v[0], v[1]) if p is None else (v[0], open(p).read().strip())
+            if quota not in ('max', '-1'): return max(1, int(int(quota) / int(period)))
+        except (OSError, IndexError, ValueError): pass
+    try: return len(os.sched_getaffinity(0))
+    except AttributeError: return os.cpu_count() or 1
+N_THREADS = int(os.environ.get('TORCH_THREADS', 0)) or _cpus()
+torch.set_num_threads(N_THREADS)
+print(f'cpu_count={os.cpu_count()} torch_threads={N_THREADS}', flush=True)
 
 def spell_numbers(t):                                                  # model rakam görmedi: 50 -> elli
     return re.sub(r'\d+', lambda m: ' ' + digits_to_words(int(m.group(0))) + ' ', t)
