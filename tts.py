@@ -1,0 +1,78 @@
+# YZ50 Demo Day: sıfırdan eğitilmiş 99M parametreli Türkçe TTS, Alperen'in sesiyle.
+# Metin -> GPT (Mimi ses token'ları) -> Mimi çözücü -> 24 kHz ses.
+import os, re, io, wave
+import numpy as np, torch, torch.nn as nn
+import torch.nn.functional as F
+from huggingface_hub import hf_hub_download
+from transformers import MimiModel
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BLOCK, N_LAYER, N_HEAD, N_EMBD, DROPOUT = 2048, 12, 12, 768, 0.0      # model.py için; asıl ayar checkpoint'ten
+for f in ('common.py', 'model.py', 'numbers.py'):
+    exec(open(os.path.join(HERE, 'src', f), encoding='utf-8').read())
+
+MODEL_REPO = os.environ.get('MODEL_REPO', 'oxyene/yz50-tts')
+CKPT_FILE = os.environ.get('CKPT_FILE', 'finetune_c_step01500.pt')
+MAX_CHARS, MAX_SECONDS, TEMP, TOP_K = 200, 12, 0.8, 80
+torch.set_num_threads(os.cpu_count() or 2)
+
+def spell_numbers(t):                                                  # model rakam görmedi: 50 -> elli
+    return re.sub(r'\d+', lambda m: ' ' + digits_to_words(int(m.group(0))) + ' ', t)
+
+def clean(text):
+    return ' '.join(spell_numbers(str(text or '')).split())[:MAX_CHARS]
+
+def load():
+    local = os.environ.get('CKPT_PATH') or hf_hub_download(MODEL_REPO, CKPT_FILE)
+    ck = torch.load(local, map_location='cpu')
+    model = GPT(ck['cfg']); model.load_state_dict({k: v.float() for k, v in ck['model'].items()}); model.eval()
+    mimi = MimiModel.from_pretrained('kyutai/mimi').eval()
+    return model, mimi
+
+@torch.no_grad()
+def lm_step(model, idx, cache, pos):
+    # KV önbellekli adım: yalnız yeni token'ları işler
+    B, T = idx.shape
+    C, nh = model.c['n_embd'], model.c['n_head']
+    x = model.wte(idx) + model.wpe(torch.arange(pos, pos + T))
+    for li, b in enumerate(model.h):
+        q, k, v = b.attn.c_attn(b.ln_1(x)).split(C, dim=2)
+        q, k, v = [t.view(B, T, nh, C // nh).transpose(1, 2) for t in (q, k, v)]
+        K, V = cache[li]
+        K[:, :, pos:pos + T], V[:, :, pos:pos + T] = k, v
+        y = F.scaled_dot_product_attention(q, K[:, :, :pos + T], V[:, :, :pos + T], is_causal=T > 1)
+        x = x + b.attn.c_proj(y.transpose(1, 2).contiguous().view(B, T, C))
+        x = x + b.mlp(b.ln_2(x))
+    return model.lm_head(model.ln_f(x[:, -1])).float()
+
+@torch.no_grad()
+def synth(model, mimi, text, seed=0, temp=TEMP, top_k=TOP_K, on_step=None):
+    # örnekleme kuralı eğitimdekiyle aynı: codebook maskesi, EOS yalnız kare sınırında, top-k
+    prompt = [BOS, ME] + encode_text(text) + [SEP]
+    c = model.c; hs = c['n_embd'] // c['n_head']; P = len(prompt)
+    n_max = min(int(MAX_SECONDS * TOK_PER_S), c['block'] - P) // N_CB * N_CB
+    cache = [tuple(torch.zeros(1, c['n_head'], c['block'], hs) for _ in range(2)) for _ in range(c['n_layer'])]
+    g = torch.Generator().manual_seed(seed)
+    logits = lm_step(model, torch.tensor([prompt]), cache, 0)
+    out = []
+    for n in range(n_max):
+        if on_step and n % 40 == 0: on_step(n)
+        cb = n % N_CB; lo = AUDIO_BASE + cb * CB_SIZE
+        mask = torch.full_like(logits, float('-inf')); mask[:, lo:lo + CB_SIZE] = 0
+        if cb == 0 and n >= N_CB: mask[:, EOS] = 0
+        v, ix = torch.topk((logits + mask) / temp, top_k)
+        tok = ix.gather(1, torch.multinomial(F.softmax(v, dim=-1), 1, generator=g))
+        if tok.item() == EOS: break
+        out.append(tok.item() - lo)
+        logits = lm_step(model, tok, cache, P + n)
+    n = len(out) // N_CB
+    if n < 2: return np.zeros(SR // 10, np.float32)
+    codes = torch.tensor(out[:n * N_CB]).view(n, N_CB).T[None]
+    return mimi.decode(codes).audio_values[0, 0].float().numpy()
+
+def to_wav(a):
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
+        w.writeframes((np.clip(a, -1, 1) * 32767).astype(np.int16).tobytes())
+    return buf.getvalue()
