@@ -44,11 +44,19 @@ Both scripts can be stopped and run again; they continue where they stopped. `re
 
 ## 3. How much does the codec lose?
 
-`python -m pipeline.codec_ceiling --wavs DIR --voice` sends real clips through Mimi and scores what comes out. No model on 8 codebooks can beat its 8-codebook row.
-First small measurement (18 real YouTube clips from 6 videos, Whisper small, CPU): 14.0% of characters change with 8 codebooks, 5.8% with 16. To repeat with Whisper large-v3 and Alperen's recordings.
+`python -m pipeline.codec_ceiling --wavs DIR --voice` sends clips through Mimi and scores what comes out. No model on 8 codebooks can beat its 8-codebook row.
+
+| Clips | Judge | Changed characters, 8 / 16 codebooks | Voice similarity, 8 / 16 |
+|---|---|---|---|
+| 18 real YouTube clips | Whisper small | 14.0% / 5.8% | - |
+| 24 of Alperen's recordings | Whisper large-v3-turbo | 3.4% / 1.0% | 0.967 / 0.985 |
+| 20 cloned clips (VoxCPM2) | Whisper large-v3-turbo | 1.6% / 1.4% | 0.962 / 0.985 |
+
+The weak judge made the loss look bigger than it is. 8 codebooks cost a little clarity and voice, far less than v1's jump from 5.6% to 12.2% word errors.
 
 ## What has been tested
 
 Tests (no GPU, no downloads): `python -m pytest tests`.
 Run on real data: YODAS2 download, cutting, Whisper small, the caption check, Mimi, shard files (2 videos, 12 of 37 clips kept; the rest had background noise or music). The archive.org search.
-Not run yet: VoxCPM2 and XTTS, the voice and quality models, ISSAI, Alania and archive.org audio downloads. The limits for noise, two voices and quality are first guesses to check on the first 100 clips.
+ISSAI and Alania: the first 40 clips of each. VoxCPM2 cloning: 100 sentences on a CPU with 48 of Alperen's recordings as reference: 96 kept, median voice similarity 0.964 (their real recordings: 0.971). At least 3 of the 4 rejected ones were number or spelling differences, not speech errors.
+Not run yet: XTTS, LoRA, the quality model (UTMOS), archive.org and podcast audio downloads.

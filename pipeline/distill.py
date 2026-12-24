@@ -226,7 +226,7 @@ if __name__ == '__main__':
     print(f'{len(items)} sentences, for example: {[i["text"] for i in items[:3]]}')
     voice = Voice(clips, Speaker())
     print(f'real recordings: similarity median {np.median(voice.real):.3f}, a clip needs {dict(zip(voice.lens, np.round(voice.mins, 3)))} by seconds')
-    writer = Writer(a.out, mimi)
+    writer = Writer(a.out, mimi, per_shard=100)                  # small files: a stopped Colab loses little
     with tempfile.TemporaryDirectory() as tmp:
         refs = references(clips, voice, tmp)
         teacher = VoxCPM2(a.lora) if a.teacher == 'voxcpm2' else XTTS()
