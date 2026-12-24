@@ -502,6 +502,16 @@ def normalize_tr(text):
     t = re.sub(r"[^\wçğıöşü ]", " ", t)
     return re.sub(r"\s+", " ", t).strip()
 
+def preload_cuda_libs():
+    # faster-whisper (CTranslate2) looks for CUDA 12 cuBLAS/cuDNN; on Colab they come from pip, so load them first
+    import ctypes, site
+    libs = [p for d in site.getsitepackages() for pat in ('nvidia/cublas/lib/libcublasLt.so.12', 'nvidia/cublas/lib/libcublas.so.12',
+            'nvidia/cudnn/lib/libcudnn*.so.9') for p in sorted(glob.glob(f'{d}/{pat}'))]
+    for _ in range(2):
+        for p in libs:
+            try: ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
+            except OSError: pass
+
 class Scorer:
     def __init__(s, dev, n_sent=50, whisper='large-v3'):
         import re
@@ -513,6 +523,7 @@ class Scorer:
         step = max(1, len(items) // n_sent)
         s.items = items[2::step][:n_sent]                     # offset 2: not the 99 sentences v2_2 picks with (every 5th from 0)
         s.mimi = MimiModel.from_pretrained('kyutai/mimi').to(dev).eval()
+        preload_cuda_libs()
         from faster_whisper import WhisperModel
         s.judge = WhisperModel(whisper, device=dev, compute_type='float16' if dev == 'cuda' else 'int8')
         try:
