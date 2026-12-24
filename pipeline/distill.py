@@ -11,7 +11,7 @@
 # --lora    a VoxCPM2 LoRA trained on the recordings, see --prep_lora
 # Every clip must pass: Whisper reads back the same sentence, the voice is as close to Alperen as their own recordings are to
 # each other, normal speaking rate. A failed sentence is tried again with a new seed.
-import os, json, time, glob, argparse, collections, tempfile, zlib
+import os, re, json, time, glob, argparse, collections, tempfile, zlib
 import numpy as np, soundfile as sf
 from pipeline.core import *
 
@@ -94,11 +94,11 @@ def alania_texts(shards):
                 yield dict(id=r['id'], text=r['text_spoken'], cat=r['text_category'])
 
 def pick_sentences(rows, n, leak, min_chars=15, max_chars=180, seed=0):
-    # n sentences: every category gets a fair share, and inside a category the ones with rare letter triples come first,
-    # so a small set still covers the sounds of Turkish
+    # n sentences: every category gets a fair share, and inside a category the ones with rarer letter triples come first,
+    # so a small set still covers the sounds of Turkish. The rarest 20% are skipped: mostly foreign names and typos
     seen, good = set(), []
     for r in rows:
-        t, why = spoken_text(r['text'] or '')
+        t, why = spoken_text(re.sub(r'^[\s\-–—•]+', '', r['text'] or ''))
         if why: continue
         k = plain(t)
         if not min_chars <= len(k) <= max_chars or k in seen or leak.hit(t): continue
@@ -110,7 +110,8 @@ def pick_sentences(rows, n, leak, min_chars=15, max_chars=180, seed=0):
         g = {r['k'][i:i + 3] for i in range(len(r['k']) - 2)}
         r['rare'] = sum(count[x] ** -0.5 for x in g) / len(g)
     cats = collections.defaultdict(list)
-    for r in sorted(good, key=lambda r: -r['rare']): cats[r['cat']].append(r)
+    good.sort(key=lambda r: -r['rare'])
+    for r in good[len(good) // 5:]: cats[r['cat']].append(r)
     out, queues = [], [iter(v) for _, v in sorted(cats.items())]
     while queues and len(out) < n:
         for q in list(queues):

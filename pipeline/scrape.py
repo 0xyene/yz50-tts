@@ -138,8 +138,9 @@ def read_bytes(b):
     return resample(x.mean(1), sr)
 
 # ---------------------------------------------------------------- gates
-def one_voice(x, speaker, limit=0.70):
+def one_voice(x, speaker, limit=0.87):
     # two people inside one clip: the first and the last half do not match
+    # (on YODAS2, halves of one person scored 0.91 or more in 14 of 16 clips, halves of two people 0.38 to 0.86)
     if len(x) < 4 * SR: return True
     h = len(x) // 2
     return float(speaker(x[:h]) @ speaker(x[h:])) >= limit
