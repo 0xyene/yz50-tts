@@ -534,9 +534,18 @@ def train(c, data_dir, out_dir, dev, log=print):
         cbl = (per / cnt.clamp(min=1)).tolist()
         # bits per audio second: sum over codebooks of mean nats per code, x frames per second, / ln 2
         return dict(val_cb=cbl, val_bits_per_s=sum(cbl) * FRAME_RATE / math.log(2), val_mean=float(np.mean(cbl)))
-    hist, t0, seen = [], time.time(), 0
+    hist, t0, seen, start = [], time.time(), 0, 0
+    os.makedirs(out_dir, exist_ok=True)
+    ck = f"{out_dir}/{c['name']}_resume.pt"
+    if os.path.exists(ck):                      # resume after a lost session: weights, optimizers, data position, history
+        st = torch.load(ck, map_location=dev, weights_only=False)
+        model.load_state_dict(st['model']); [o.load_state_dict(x) for o, x in zip(opts, st['opts'])]
+        start, hist, seen = st['step'], st['hist'], st['seen']; tr.epoch, tr.ptr = st['epoch'], st['ptr']
+        tr.rng = np.random.default_rng(c['seed'] + 1000 * tr.epoch); tr.repack(); tr.ptr = st['ptr']
+        t0 -= st['minutes'] * 60
+        log(f"[{c['name']}] resumed at step {start}")
     model.train(); recent = []
-    for step in range(c['steps']):
+    for step in range(start, c['steps']):
         f = lr_at(step) / c['lr']
         for o, bl in zip(opts, base_lr):
             for g, l0 in zip(o.param_groups, bl): g['lr'] = l0 * f
@@ -555,9 +564,12 @@ def train(c, data_dir, out_dir, dev, log=print):
         if (step + 1) % max(1, c['steps'] // 6) == 0 or step + 1 == c['steps']:
             e = evaluate(); e.update(step=step + 1, train=float(np.mean(recent)), minutes=(time.time() - t0) / 60,
                                      audio_h=seen / FRAME_RATE / 3600)
-            hist.append(e); log(f"[{c['name']}] eval {json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in e.items() if k != 'val_cb'})}")
-    os.makedirs(out_dir, exist_ok=True)
+            hist.append(e)
+            torch.save(dict(model=model.state_dict(), opts=[o.state_dict() for o in opts], step=step + 1, hist=hist, seen=seen,
+                            epoch=tr.epoch, ptr=tr.ptr, minutes=(time.time() - t0) / 60), ck + '.part'); os.replace(ck + '.part', ck)
+            log(f"[{c['name']}] eval {json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in e.items() if k != 'val_cb'})}")
     torch.save(dict(model=model.state_dict(), cfg=c), f"{out_dir}/{c['name']}.pt")
+    if os.path.exists(ck): os.remove(ck)
     return model, dict(params=n_params, body_params=n_params - emb, train_hours=tr.audio_seconds() / 3600,
                        train_minutes=(time.time() - t0) / 60, hist=hist)
 
@@ -675,7 +687,7 @@ if __name__ == '__main__':
     ap.add_argument('--variant', nargs='+', required=True)
     ap.add_argument('--data', required=True); ap.add_argument('--out', required=True)
     ap.add_argument('--steps', type=int); ap.add_argument('--data_files', type=int)
-    ap.add_argument('--n_sent', type=int, default=50); ap.add_argument('--no_score', action='store_true')
+    ap.add_argument('--n_sent', type=int, default=100); ap.add_argument('--no_score', action='store_true')
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     a = ap.parse_args()
     if a.device == 'cuda':
