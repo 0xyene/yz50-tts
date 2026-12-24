@@ -1,0 +1,227 @@
+# Real Turkish speech from the web -> filtered training tokens.
+#
+#   python -m pipeline.scrape --source archive --out .../tokens/real_archive --hours 5     # archive.org, open licences only
+#   python -m pipeline.scrape --source rss --feeds https://.../feed.xml --out ...           # podcasts whose feed states an open licence
+#   python -m pipeline.scrape --source yodas --shards 0 2 --out ...                         # YODAS2: Creative Commons YouTube speech
+#   python -m pipeline.scrape --source issai --out ...                                      # ISSAI Turkish Speech Corpus (MIT, 218 h)
+#   python -m pipeline.scrape --source alania --shards 101 342 --out ...                    # the rest of the pretraining corpus
+#   python -m pipeline.scrape --source folder --path my_audio/ --tag me --out ...           # your own recordings
+#
+# Long recordings (archive, rss, yodas, folder): cut at pauses -> Whisper writes the text -> gates -> Mimi tokens.
+# Corpora with checked text (issai, alania): gates -> Mimi tokens.
+# YouTube itself is not scraped: YODAS2 already holds its Creative Commons speech, with captions.
+import os, io, re, json, time, glob, argparse, tarfile, tempfile, zlib, urllib.request, urllib.parse
+import xml.etree.ElementTree as ET
+import numpy as np, soundfile as sf
+from pipeline.core import *
+
+AUDIO_EXT = ('.wav', '.flac', '.mp3', '.m4a', '.ogg', '.opus', '.aac')
+
+# ---------------------------------------------------------------- web
+def get(url, tries=4):
+    for k in range(tries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'tr-speech-data/1.0'}), timeout=60) as r: return r.read()
+        except OSError as e:
+            if k == tries - 1 or getattr(e, 'code', 0) in (401, 403, 404): raise
+            time.sleep(2 ** (k + 1))
+
+def download(url, folder):
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+    p = f'{folder}/audio{ext if ext in AUDIO_EXT else ".bin"}'
+    with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'tr-speech-data/1.0'}), timeout=120) as r, open(p, 'wb') as f:
+        while b := r.read(1 << 20): f.write(b)
+    return p
+
+def open_licence(u):
+    # Creative Commons or public domain, and changes allowed (no ND)
+    m = re.search(r'creativecommons\.org/(licenses|publicdomain)/([a-z0-9+-]+)', (u or '').lower())
+    return bool(m) and 'nd' not in m.group(2).split('-')
+
+# Each source yields dict(source=unique name, licence=..., load=function(folder) -> audio path, captions=None or [(start, end, text)])
+def archive_items(query, per_page=100):
+    q = f'({query}) AND mediatype:audio AND language:(tur OR Turkish) AND licenseurl:*creativecommons*'
+    page = 1
+    while True:
+        u = 'https://archive.org/advancedsearch.php?' + urllib.parse.urlencode(
+            [('q', q), ('fl[]', 'identifier'), ('fl[]', 'licenseurl'), ('sort[]', 'identifier asc'), ('rows', per_page), ('page', page), ('output', 'json')])
+        docs = json.loads(get(u))['response']['docs']
+        if not docs: return
+        for d in docs:
+            if not open_licence(d.get('licenseurl')): continue
+            i = d['identifier']; time.sleep(1)
+            files = [f for f in json.loads(get(f'https://archive.org/metadata/{urllib.parse.quote(i)}')).get('files', []) if f['name'].lower().endswith(AUDIO_EXT)]
+            best = {}                                            # the same recording is often there as wav, mp3 and ogg: keep one
+            for f in sorted(files, key=lambda f: (f.get('source') != 'original', f['name'])): best.setdefault(f.get('original') if f.get('source') != 'original' else f['name'], f)
+            for f in best.values():
+                url = f'https://archive.org/download/{urllib.parse.quote(i)}/{urllib.parse.quote(f["name"])}'
+                yield dict(source=f'archive:{i}/{f["name"]}', licence=d['licenseurl'], url=url, load=lambda folder, url=url: download(url, folder), captions=None)
+        page += 1
+
+LICENCE_TAGS = ('{http://backend.userland.com/creativeCommonsRssModule}license', '{http://web.resource.org/cc/}license',
+                '{http://creativecommons.org/ns#}license', '{https://podcastindex.org/namespace/1.0}license')
+def feed_licence(node):
+    for t in LICENCE_TAGS:
+        e = node.find(t)
+        if e is not None:
+            v = ' '.join([e.text or '', *e.attrib.values()])
+            if open_licence(v): return v.strip()
+            m = re.fullmatch(r'cc-(by|by-sa|by-nc|by-nc-sa)-\d\.\d|cc0-1\.0', v.strip().lower())
+            if m: return v.strip()
+    return None
+def rss_items(feeds, own=False):
+    for feed in feeds:
+        raw = get(feed)
+        if b'<!ENTITY' in raw: print('skipped, feed defines entities:', feed); continue
+        ch = ET.fromstring(raw).find('channel')
+        for it in ch.iter('item'):
+            e = it.find('enclosure'); lic = 'own recording' if own else feed_licence(it) or feed_licence(ch)
+            if e is None: continue
+            if not lic: print('skipped, no open licence in the feed:', feed); break
+            url = e.attrib['url']
+            yield dict(source=f'rss:{url}', licence=lic, url=url, load=lambda folder, url=url: download(url, folder), captions=None)
+
+def yodas_items(shards, lang='tr000'):
+    # tr000: captions written by people, tr100: automatic captions. Either way Whisper must agree with them
+    from huggingface_hub import hf_hub_download
+    for i in shards:
+        with tempfile.TemporaryDirectory() as tmp:
+            f = lambda p: hf_hub_download('espnet/yodas2', f'data/{lang}/{p}', repo_type='dataset', local_dir=tmp)
+            caps = {o['audio_id']: parse_captions(o['text']) for o in json.load(open(f(f'text/{i:08d}.json'), encoding='utf-8'))}
+            with tarfile.open(f(f'audio/{i:08d}.tar.gz')) as tar:
+                for m in tar:
+                    vid = os.path.splitext(os.path.basename(m.name))[0]
+                    if not m.isfile() or not caps.get(vid): continue
+                    def load(folder, m=m):
+                        p = f'{folder}/audio.wav'; open(p, 'wb').write(tar.extractfile(m).read()); return p
+                    yield dict(source=f'yodas:{vid}', licence='CC BY 3.0 (YouTube)', url=f'https://www.youtube.com/watch?v={vid}', load=load, captions=caps[vid])
+def parse_captions(d):
+    # {"<video>-<number>-<start>-<end>": text}, times in 1/100 s
+    out = []
+    for k, t in sorted(d.items()):
+        a, b = k.split('-')[-2:]; out.append((int(a) / 100, int(b) / 100, t))
+    return out
+
+def folder_items(path):
+    for p in sorted(glob.glob(f'{path}/**/*', recursive=True)):
+        if p.lower().endswith(AUDIO_EXT): yield dict(source=f'file:{os.path.relpath(p, path)}', licence='own recording', url='', load=lambda folder, p=p: p, captions=None)
+
+# Corpora with checked text yield (key, audio, text, tag or None, extra fields)
+def alania_pairs(shards):
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+    for i in shards:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = hf_hub_download('cloud0day3/alania-synthetic-speech-tr', f'data/cc-by/train-{i:05d}.parquet', repo_type='dataset', local_dir=tmp)
+            for b in pq.ParquetFile(p).iter_batches(256, columns=['id', 'audio', 'text_spoken', 'gender', 'voice_id', 'qc_utmos', 'license']):
+                for r in b.to_pylist():
+                    yield f"alania:{r['id']}", (lambda b=r['audio']['bytes']: read_bytes(b)), r['text_spoken'], TAGS.get(r['gender']), \
+                          dict(voice=r['voice_id'], utmos=r['qc_utmos'], licence=r['license'])
+def issai_pairs():
+    from huggingface_hub import HfApi, hf_hub_download
+    for name in sorted(HfApi().list_repo_files('issai/Turkish_Speech_Corpus', repo_type='dataset')):
+        if not re.search(r'\.(tar|tar\.gz|tgz)$', name): continue
+        with tempfile.TemporaryDirectory() as tmp:
+            yield from tar_pairs(hf_hub_download('issai/Turkish_Speech_Corpus', name, repo_type='dataset', local_dir=tmp), 'issai', 'MIT')
+def tar_pairs(path, prefix, licence):
+    # a.wav + a.txt side by side, in any order inside the archive
+    with tarfile.open(path) as tar:
+        half = {}
+        for m in tar:
+            stem, ext = os.path.splitext(m.name)
+            if not m.isfile() or os.path.basename(stem).startswith('._') or ext not in AUDIO_EXT + ('.txt',): continue
+            other = half.pop(stem, None)
+            data = tar.extractfile(m).read()
+            if other is None: half[stem] = data; continue
+            text, audio = (data, other) if ext == '.txt' else (other, data)
+            yield f'{prefix}:{stem}', (lambda b=audio: read_bytes(b)), text.decode('utf-8', 'replace').strip(), None, dict(licence=licence)
+def read_bytes(b):
+    x, sr = sf.read(io.BytesIO(b), dtype='float32', always_2d=True)
+    return resample(x.mean(1), sr)
+
+# ---------------------------------------------------------------- gates
+def one_voice(x, speaker, limit=0.70):
+    # two people inside one clip: the first and the last half do not match
+    if len(x) < 4 * SR: return True
+    h = len(x) // 2
+    return float(speaker(x[:h]) @ speaker(x[h:])) >= limit
+
+def caption_text(caps, a, b):
+    return ' '.join(t for s, e, t in caps if a <= (s + e) / 2 <= b)
+
+def check(x, text, tag, gates):
+    # (tag, None) or (None, reason). Cheap checks first
+    why = clip_problem(x, text)
+    if why: return None, why
+    if gates['snr'] and snr_db(x) < gates['snr']: return None, 'noise or music'
+    if tag is None:
+        tag, _ = gender_tag(x)
+        if tag is None: return None, 'unclear pitch'
+    if gates['speaker'] and not one_voice(x, gates['speaker']): return None, 'two voices'
+    if gates['mos'] and (m := gates['mos'](x)) < gates['min_mos']: return None, 'low quality'
+    return tag, None
+
+def from_recordings(items, asr, writer, gates, leak, tag=None, hours=None, max_minutes=180, log=print):
+    for it in items:
+        if hours and writer.seconds >= hours * 3600: break
+        if it['source'] in writer.sources: continue
+        try:
+            with tempfile.TemporaryDirectory() as tmp: x = load_audio(it['load'](tmp))[:max_minutes * 60 * SR]
+        except (OSError, RuntimeError) as e: log(f"skipped {it['source']}: {str(e)[:150]}"); continue
+        for a, b in segments(x) if len(x) > SR else []:
+            key = f"{it['source']}|{a:.2f}"
+            if key in writer.done: continue
+            s = level(x[int(a * SR):int(b * SR)])
+            if gates['snr'] and snr_db(s) < gates['snr']: writer.reject(key, 'noise or music'); continue
+            r = asr(s, None)
+            if r['language'] != 'tr' or r['language_prob'] < 0.8: writer.reject(key, 'not Turkish'); continue
+            if r['logprob'] < -0.6: writer.reject(key, 'unsure transcript', text=r['text']); continue
+            text, why = spoken_text(r['text'])
+            if why: writer.reject(key, why, text=r['text']); continue
+            if it['captions']:
+                c = caption_text(it['captions'], a, b)
+                if cer(c, text) > 0.3: writer.reject(key, 'caption disagrees', text=text, caption=c); continue
+            if leak.hit(text): writer.reject(key, 'benchmark sentence'); continue
+            t, why = check(s, text, tag, gates)
+            if why: writer.reject(key, why, text=text); continue
+            writer.add(key, s, text, t, licence=it['licence'], url=it['url'], logprob=round(r['logprob'], 3))
+        writer.source_done(it['source']); log(f"{it['source']}: {writer.summary()}")
+    writer.flush()
+
+def from_pairs(pairs, writer, gates, leak, hours=None, log=print):
+    for n, (key, load, text, tag, extra) in enumerate(pairs):
+        if hours and writer.seconds >= hours * 3600: break
+        if key in writer.done: continue
+        text, why = spoken_text(text or '')
+        if not why and leak.hit(text): why = 'benchmark sentence'
+        if not why:
+            x = trim(load())
+            if x is None: why = 'silence'
+            else: x = level(x); tag, why = check(x, text, tag, gates)
+        if why: writer.reject(key, why)
+        else: writer.add(key, x, text, tag, **extra)
+        if (n + 1) % 2000 == 0: log(writer.summary())
+    writer.flush()
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--source', required=True, choices=['archive', 'rss', 'yodas', 'issai', 'alania', 'folder']); ap.add_argument('--out', required=True)
+    ap.add_argument('--hours', type=float, help='stop after this many kept hours')
+    ap.add_argument('--query', default='librivox OR audiobook OR podcast OR lecture', help='archive.org search words')
+    ap.add_argument('--feeds', nargs='*', default=[]); ap.add_argument('--own', action='store_true', help='the feeds are yours')
+    ap.add_argument('--shards', type=int, nargs=2, default=[0, 1], help='first and one past the last shard'); ap.add_argument('--lang', default='tr000')
+    ap.add_argument('--path'); ap.add_argument('--tag', choices=list(TAGS))
+    ap.add_argument('--min_snr', type=float, default=20.0); ap.add_argument('--min_mos', type=float, default=2.5); ap.add_argument('--no_mos', action='store_true')
+    a = ap.parse_args()
+    clean = a.source == 'alania'                                 # already filtered by its authors, one voice per clip
+    per_shard = 5000 if clean else 500
+    writer = Writer(a.out, Mimi(), per_shard)
+    leak = LeakCheck(freya_sentences())
+    gates = dict(snr=0 if clean else a.min_snr, speaker=None if clean or a.tag == 'me' else Speaker(), mos=None if clean or a.no_mos else Utmos(), min_mos=a.min_mos)
+    if a.source in ('alania', 'issai'):
+        from_pairs(alania_pairs(range(*a.shards)) if clean else issai_pairs(), writer, gates, leak, a.hours)
+    else:
+        items = {'archive': lambda: archive_items(a.query), 'rss': lambda: rss_items(a.feeds, a.own),
+                 'yodas': lambda: yodas_items(range(*a.shards), a.lang), 'folder': lambda: folder_items(a.path)}[a.source]()
+        from_recordings(items, Whisper(), writer, gates, leak, TAGS.get(a.tag), a.hours)
+    print(writer.summary())

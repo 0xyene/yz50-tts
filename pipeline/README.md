@@ -1,0 +1,45 @@
+# Data pipeline
+
+Makes training data for the TTS in the token format that `train/` and `exp/lab.py` already read (`train_*.npz`: text + 8 Mimi codes per frame).
+
+## Is data the limit?
+
+| | Clean speech | What the logs show |
+|---|---|---|
+| Pretraining (Alania, made by VoxCPM2) | 356 h (100 files, about 3.6 h each) | At step 60,000: training loss 2.79, validation 3.27. Validation has been flat since about step 48,000. |
+| Alperen's voice (`me_read`) | 15.5 min | Validation loss is best at step 200-300 (4.23), then rises to 4.62 while training loss falls to 2.91. Word errors go from 5.6% to 12.2%. |
+
+So the voice fine-tune is the short side: v1 memorises 15 minutes. Pretraining has about 5,500 h of audio seen from 356 h, so each clip was heard about 15 times; more files should help there too, but less.
+
+## 1. Distillation: more of Alperen's voice
+
+```bash
+pip install voxcpm faster-whisper
+python -m pipeline.distill --me $D/tokens/me_read --out $D/tokens/me_distill_test --n 100     # listen to out/listen/*.wav first
+python -m pipeline.distill --me $D/tokens/me_read --out $D/tokens/me_distill --n 8000
+```
+
+VoxCPM2 speaks new Turkish sentences with Alperen's recordings as the reference. A clip is kept only if Whisper reads back the same sentence (CER up to 5%) and the voice is about as close to Alperen as their own recordings are to each other. Freya-TR-Eval and the validation sentences are never used.
+`--me` also takes the raw recordings (`metadata.jsonl`, `sentences.json`, wavs), which are better references than the Mimi copies in `me_read`.
+If the voice gate rejects many clips, train a LoRA on the recordings first: `--prep_lora <VoxCPM2 folder> --out lora/`, then VoxCPM's `scripts/train_voxcpm_finetune.py`, then `--lora lora/ckpt/latest`.
+
+To train on it: `EXTRA = [(f'{ROOT}/tokens/me_read', 20), (f'{ROOT}/tokens/me_distill', 1)]` in `v2_1_finetune_clean`.
+
+## 2. Scraping: real Turkish speech
+
+`python -m pipeline.scrape --source ...`
+
+| Source | What | Licence |
+|---|---|---|
+| `alania --shards 101 342` | the rest of the pretraining corpus (synthetic) | CC BY 4.0 |
+| `issai` | Turkish Speech Corpus, 218 h, real | MIT |
+| `yodas --shards 0 N` | Creative Commons YouTube speech with captions, real | CC BY 3.0 |
+| `archive` | archive.org audio, including LibriVox | only open licences |
+| `rss --feeds URL` | podcasts whose feed states an open licence | only open licences |
+| `folder --path DIR --tag me` | your own recordings | yours |
+
+Long recordings are cut at pauses and transcribed with Whisper. Clips are dropped for: other languages, unsure transcripts, disagreement with the captions, noise or music, two voices, low predicted quality, odd speaking rate, or a benchmark sentence.
+
+Both scripts can be stopped and run again; they continue where they stopped. `rejected.jsonl` says why each clip was dropped.
+
+Tests (no GPU, no downloads): `python -m pytest tests`. The downloads, VoxCPM2, Whisper and the voice and quality models have not been run yet, and the limits for noise, two voices and quality are first guesses to check on the first 100 clips.
