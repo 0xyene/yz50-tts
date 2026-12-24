@@ -23,6 +23,7 @@ def test_text():
     assert spoken_text('İşler %20 arttı, 3 kişi geldi.')[0] == 'İşler yüzde yirmi arttı, üç kişi geldi.'
     for bad in ['Saat 12:30 oldu', '3,5 lira', 'a@b.com', 'Привет dünya', '007 geldi', '', '...', 'evet evet evet evet evet']: assert spoken_text(bad)[1], bad
     assert cer('Merhaba, dünya!', 'merhaba dünya') == 0 and cer('IŞIK', 'ışık') == 0 and cer('20 lira', 'yirmi lira') == 0
+    assert cer('Üçüncü kata çıkın.', '3. kata çıkın') == 0 and cer('Lig tv izle', 'LigTV izle') == 0 and cer('Yüzde kırk ikisi otuz bin yüz lira', "%42'si 30.100 lira") < 0.06 and cer('Numaram üç. Tamam.', 'Numaram 3. Tamam.') == 0
 
 def test_leak():
     l = LeakCheck(['Bugün hava çok güzel ve sıcak olacak.', 'Tamam.'])

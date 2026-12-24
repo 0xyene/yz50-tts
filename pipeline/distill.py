@@ -39,7 +39,14 @@ class Voice:
         E = np.stack([speaker(x) for _, _, x in clips]); s.E = E
         S = E.sum(0); loo = S[None] - E; loo /= np.linalg.norm(loo, axis=1, keepdims=True)
         s.real = (E * loo).sum(1); s.centre = S / np.linalg.norm(S)
-        s.min = float(np.percentile(s.real, 10)) - margin
+        # short clips always score lower, so the limit depends on length: the real recordings are cut to each length and scored
+        s.lens, s.mins = [], []
+        for d in (1.5, 2.0, 3.0, 4.5):
+            cut = [x[(len(x) - int(d * SR)) // 2:][:int(d * SR)] for _, _, x in clips if len(x) >= d * SR]
+            if len(cut) < 10: continue
+            s.lens.append(d); s.mins.append(float(np.percentile([speaker(x) @ s.centre for x in cut], 10)) - margin)
+        if not s.lens: s.lens, s.mins = [0.0], [float(np.percentile(s.real, 10)) - margin]
+    def limit(s, x): return float(np.interp(len(x) / SR, s.lens, s.mins))
     def sim(s, x): return float(s.speaker(x) @ s.centre)
 
 def references(clips, voice, folder, n=6, seconds=20.0):
@@ -63,11 +70,13 @@ def seed_all(n):
     torch.manual_seed(n); np.random.seed(n)
 class VoxCPM2:
     def __init__(s, lora=None, cfg=2.0, steps=10):
+        import torch
+        if not hasattr(torch.jit, 'script'): torch.jit.script = lambda f: f     # removed in new torch versions, voxcpm 2.0.3 still uses it
         from voxcpm import VoxCPM
-        kw = {}
+        kw = dict(optimize=device() == 'cuda')
         if lora:
             from voxcpm.model.voxcpm2 import LoRAConfig
-            kw = dict(lora_weights_path=lora, lora_config=LoRAConfig(**json.load(open(f'{lora}/lora_config.json'))['lora_config']))
+            kw.update(lora_weights_path=lora, lora_config=LoRAConfig(**json.load(open(f'{lora}/lora_config.json'))['lora_config']))
         s.m = VoxCPM.from_pretrained('openbmb/VoxCPM2', load_denoiser=False, **kw); s.cfg, s.steps = cfg, steps
     def speak(s, text, ref, seed):
         # reference only, no transcript: the continuation mode skips words far more often (Alania-2 report: 21.9% against 1.7%)
@@ -141,7 +150,7 @@ def distill(items, teacher, refs, voice, asr, writer, max_cer=0.05, tries=3, lis
             if why is None:
                 c = cer(it['text'], asr(x)['text']); why = 'words' if c > max_cer else None
             if why is None:
-                sim = voice.sim(x); why = 'voice' if sim < voice.min else None
+                sim = voice.sim(x); why = 'voice' if sim < voice.limit(x) else None
             if c is not None: stats['cer'].append(c)
             if sim is not None: stats['sim'].append(sim)
             if why is None: break
@@ -154,7 +163,7 @@ def distill(items, teacher, refs, voice, asr, writer, max_cer=0.05, tries=3, lis
             el = time.time() - t0
             log(f'{n + 1}/{len(items)} | {writer.summary()} | {el / 60:.1f} min, {el / max(made, 1e-6):.2f} s of compute per s of audio')
     writer.flush()
-    r = dict(kept=writer.clips, hours=writer.seconds / 3600, rejected=dict(writer.reasons), real_sim_median=float(np.median(voice.real)), sim_min=voice.min,
+    r = dict(kept=writer.clips, hours=writer.seconds / 3600, rejected=dict(writer.reasons), real_sim_median=float(np.median(voice.real)), sim_limits=dict(zip(voice.lens, voice.mins)),
              first_pass_cer=float(np.mean(stats['cer'])) if stats['cer'] else None, sim_median=float(np.median(stats['sim'])) if stats['sim'] else None,
              minutes=(time.time() - t0) / 60)
     json.dump(r, open(f'{writer.out}/report.json', 'w'), indent=1); log(json.dumps(r))
@@ -201,6 +210,7 @@ if __name__ == '__main__':
     ap.add_argument('--teacher', choices=['voxcpm2', 'xtts'], default='voxcpm2'); ap.add_argument('--lora')
     ap.add_argument('--texts', help='jsonl or json list with id, text, cat; default: Alania shards that pretraining did not use')
     ap.add_argument('--text_shards', type=int, nargs=2, default=[101, 105]); ap.add_argument('--max_cer', type=float, default=0.05)
+    ap.add_argument('--whisper', default='large-v3-turbo')
     ap.add_argument('--prep_lora', metavar='VOXCPM2_FOLDER', help='only write the LoRA training files to --out and stop')
     a = ap.parse_args()
     mimi = Mimi()
@@ -215,9 +225,9 @@ if __name__ == '__main__':
     items = pick_sentences(rows, a.n, leak)
     print(f'{len(items)} sentences, for example: {[i["text"] for i in items[:3]]}')
     voice = Voice(clips, Speaker())
-    print(f'real recordings: similarity median {np.median(voice.real):.3f}, a clip needs {voice.min:.3f}')
+    print(f'real recordings: similarity median {np.median(voice.real):.3f}, a clip needs {dict(zip(voice.lens, np.round(voice.mins, 3)))} by seconds')
     writer = Writer(a.out, mimi)
     with tempfile.TemporaryDirectory() as tmp:
         refs = references(clips, voice, tmp)
         teacher = VoxCPM2(a.lora) if a.teacher == 'voxcpm2' else XTTS()
-        distill(items, teacher, refs, voice, Whisper(), writer, a.max_cer)
+        distill(items, teacher, refs, voice, Whisper(a.whisper), writer, a.max_cer)

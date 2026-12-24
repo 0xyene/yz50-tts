@@ -32,8 +32,18 @@ def spoken_text(t):
     if len(w) > 4 and collections.Counter(w).most_common(1)[0][1] > 0.4 * len(w): return None, 'repeated words'
     return ' '.join(t.split()), None
 
+_ORD = dict(bir='birinci', iki='ikinci', üç='üçüncü', dört='dördüncü', beş='beşinci', altı='altıncı', yedi='yedinci', sekiz='sekizinci',
+            dokuz='dokuzuncu', on='onuncu', yirmi='yirminci', otuz='otuzuncu', kırk='kırkıncı', elli='ellinci', altmış='altmışıncı',
+            yetmiş='yetmişinci', seksen='sekseninci', doksan='doksanıncı', yüz='yüzüncü', bin='bininci', milyon='milyonuncu',
+            milyar='milyarıncı', sıfır='sıfırıncı')
+def ordinal(n):
+    w = digits_to_words(n).split()
+    return ' '.join(w[:-1] + [_ORD[w[-1]]])
+
 def plain(t):
-    # for comparing texts: lower case, digits as words, no punctuation
+    # for comparing texts: lower case, digits as words ("3. kat" -> "üçüncü kat"), no punctuation
+    t = re.sub(r'%\s*(?=\d)', 'yüzde ', t); t = re.sub(r'\d{1,3}(\.\d{3})+\b', lambda m: m.group().replace('.', ''), t)
+    t = re.sub(r'\b(\d{1,9})\.(?= [a-zçğıöşü])', lambda m: ordinal(int(m.group(1))), t)
     t = t.replace('I', 'ı').replace('İ', 'i').lower().replace('â', 'a').replace('î', 'i').replace('û', 'u')
     t = re.sub(r'\d+', lambda m: digits_to_words(int(m.group())) if len(m.group()) <= 12 else m.group(), t)
     t = re.sub(r"['’]", '', t)
@@ -48,7 +58,8 @@ def edit_distance(a, b):
     return prev[-1]
 
 def cer(ref, hyp):
-    r, h = plain(ref), plain(hyp)
+    # spaces do not count: "lig tv" and "LigTV" sound the same
+    r, h = plain(ref).replace(' ', ''), plain(hyp).replace(' ', '')
     return edit_distance(r, h) / max(1, len(r))
 
 class LeakCheck:
