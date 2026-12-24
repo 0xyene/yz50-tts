@@ -204,13 +204,11 @@ class FlatLM(nn.Module):
         if s.c['cb_loss'] or restricted:
             # softmax over the 2048 codes of the codebook that comes next (+ EOS on codebook 0) instead of all 16k tokens
             hv, yv, cv = h[valid], y[valid], cb[valid]
-            W = s.head.weight
+            full = s.head(hv).float()                                                  # (N, V)
             lo = AUDIO_BASE + cv * CB_SIZE
-            codes_w = W[AUDIO_BASE:].view(K, CB_SIZE, -1)[cv]                          # (N, 2048, d)
-            logits = torch.einsum('nd,ncd->nc', hv, codes_w)
-            eos = (hv @ W[EOS]).unsqueeze(1)
-            eos = torch.where(cv.unsqueeze(1) == 0, eos, torch.full_like(eos, -1e4))
-            logits = torch.cat([logits, eos], 1).float()
+            idx = lo.unsqueeze(1) + torch.arange(CB_SIZE, device=x.device)             # columns of the next codebook
+            eos = torch.where(cv == 0, full[:, EOS], torch.full_like(full[:, EOS], -1e4)).unsqueeze(1)
+            logits = torch.cat([full.gather(1, idx), eos], 1)
             tgt = torch.where(yv == EOS, CB_SIZE, yv - lo)
             nll = F.cross_entropy(logits, tgt, reduction='none')
         else:
