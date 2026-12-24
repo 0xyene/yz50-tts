@@ -146,3 +146,18 @@ def test_real_mimi_shape():
     x = [voice(1.01), voice(2.5)]
     c = core.Mimi(MimiModel(MimiConfig())).encode(x)
     assert [k.shape for k in c] == [(math.ceil(len(w) / SPF), 8) for w in x] and max(k.max() for k in c) < CB_SIZE
+
+def test_alania_files(tmp_path, monkeypatch):
+    # files come in order, the next one is fetched ahead, and each is deleted once used
+    import pyarrow as pa, pyarrow.parquet as pq
+    def fetch(i, config, folder):
+        os.makedirs(folder, exist_ok=True); b = io.BytesIO(); sf.write(b, voice(2), SR, format='FLAC')
+        t = pa.table(dict(id=[f'{i}-a'], audio=[dict(bytes=b.getvalue(), path=None)], text_spoken=['Bu bir deneme cümlesi.'], gender=['male'],
+                          voice_id=['v'], qc_utmos=[3.5], license=['CC-BY-4.0']))
+        pq.write_table(t, f'{folder}/x.parquet'); return f'{folder}/x.parquet'
+    monkeypatch.setattr(S, 'alania_file', fetch)
+    seen = []
+    for i, p in S.alania_files([5, 7, 9]):
+        seen.append((i, [k for k, *_ in S.alania_rows(p)]))
+    assert seen == [(5, ['alania:5-a']), (7, ['alania:7-a']), (9, ['alania:9-a'])] and not os.path.exists(p)
+    assert [k for k, *_ in S.alania_pairs([1])] == ['alania:1-a']

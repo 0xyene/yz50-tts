@@ -10,7 +10,7 @@
 # Long recordings (archive, rss, yodas, folder): cut at pauses -> Whisper writes the text -> gates -> Mimi tokens.
 # Corpora with checked text (issai, alania): gates -> Mimi tokens.
 # YouTube itself is not scraped: YODAS2 already holds its Creative Commons speech, with captions.
-import os, io, re, json, time, glob, argparse, tarfile, tempfile, zlib, urllib.request, urllib.parse
+import os, io, re, json, time, glob, argparse, tarfile, tempfile, zlib, itertools, collections, urllib.request, urllib.parse
 import xml.etree.ElementTree as ET
 import numpy as np, soundfile as sf
 from pipeline.core import *
@@ -109,16 +109,35 @@ def folder_items(path):
         if p.lower().endswith(AUDIO_EXT): yield dict(source=f'file:{os.path.relpath(p, path)}', licence='own recording', url='', load=lambda folder, p=p: p, captions=None)
 
 # Corpora with checked text yield (key, audio, text, tag or None, extra fields)
-def alania_pairs(shards, config='cc-by'):
-    import pyarrow.parquet as pq
+ALANIA = 'cloud0day3/alania-synthetic-speech-tr'
+def alania_file(i, config, folder):
     from huggingface_hub import hf_hub_download
-    for i in shards:
-        with tempfile.TemporaryDirectory() as tmp:
-            p = hf_hub_download('cloud0day3/alania-synthetic-speech-tr', f'data/{config}/train-{i:05d}.parquet', repo_type='dataset', local_dir=tmp)
-            for b in pq.ParquetFile(p).iter_batches(256, columns=['id', 'audio', 'text_spoken', 'gender', 'voice_id', 'qc_utmos', 'license']):
-                for r in b.to_pylist():
-                    yield f"alania:{r['id']}", r['audio']['bytes'], r['text_spoken'], TAGS.get(r['gender']), \
-                          dict(voice=r['voice_id'], utmos=r['qc_utmos'], licence=r['license'])
+    return hf_hub_download(ALANIA, f'data/{config}/train-{i:05d}.parquet', repo_type='dataset', local_dir=folder)
+def alania_files(shards, config='cc-by', ahead=1):
+    # (i, path) for each file; the next `ahead` files download while this one is used, so the GPU does not wait. Each file is deleted after use
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    tmp, todo, q = tempfile.mkdtemp(), iter(shards), collections.deque()
+    ex = ThreadPoolExecutor(1)
+    def start(i): q.append((i, ex.submit(alania_file, i, config, f'{tmp}/{i}')))
+    try:
+        for i in itertools.islice(todo, ahead + 1): start(i)
+        while q:
+            i, f = q.popleft()
+            nxt = next(todo, None)
+            if nxt is not None: start(nxt)
+            yield i, f.result()
+            shutil.rmtree(f'{tmp}/{i}', ignore_errors=True)
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True); shutil.rmtree(tmp, ignore_errors=True)
+def alania_rows(path):
+    import pyarrow.parquet as pq
+    for b in pq.ParquetFile(path).iter_batches(256, columns=['id', 'audio', 'text_spoken', 'gender', 'voice_id', 'qc_utmos', 'license']):
+        for r in b.to_pylist():
+            yield f"alania:{r['id']}", r['audio']['bytes'], r['text_spoken'], TAGS.get(r['gender']), \
+                  dict(voice=r['voice_id'], utmos=r['qc_utmos'], licence=r['license'])
+def alania_pairs(shards, config='cc-by'):
+    for _, p in alania_files(shards, config): yield from alania_rows(p)
 def issai_pairs():
     with hf_open('issai/Turkish_Speech_Corpus', 'ISSAI_TSC_218.tar.gz') as f: yield from tar_pairs(f, 'issai', 'MIT')
 def tar_pairs(f, prefix, licence):
@@ -253,9 +272,9 @@ if __name__ == '__main__':
     leak = LeakCheck(freya_sentences())
     gates = dict(snr=0 if clean else a.min_snr, speaker=None if clean or a.source == 'issai' or a.tag == 'me' else Speaker(), mos=None if clean or a.no_mos else Utmos(), min_mos=a.min_mos)
     if a.source == 'alania':
-        for i in range(*a.shards):                               # one parquet file (about 3.6 h) at a time; finished files are skipped on a rerun
-            if f'alania:{a.config}:{i}' in writer.sources: continue
-            from_pairs(alania_pairs([i], a.config), writer, gates, leak, a.hours, workers=a.workers)
+        todo = [i for i in range(*a.shards) if f'alania:{a.config}:{i}' not in writer.sources]     # finished files are skipped on a rerun
+        for i, p in alania_files(todo, a.config):                # one parquet file (about 3.6 h) at a time
+            from_pairs(alania_rows(p), writer, gates, leak, a.hours, workers=a.workers)
             if a.hours and writer.seconds >= a.hours * 3600: break
             writer.source_done(f'alania:{a.config}:{i}'); writer.flush(); print(f'file {i} done |', writer.summary(), flush=True)
     elif a.source == 'issai':
