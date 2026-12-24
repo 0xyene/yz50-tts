@@ -39,6 +39,9 @@ if __name__ == '__main__':
             _, o = sh([f'{HERE}/setup_vm.sh', s, a.bundle], timeout=3600); say('setup done')
             push(s, a.local)
         cell = ('%%bash\ncd /content/repo && pip -q install voxcpm faster-whisper 2>&1 | tail -1\n'
+                # faster-whisper needs CUDA 12 cuBLAS/cuDNN; Colab's image has other versions, the pip wheels are found this way
+                'export LD_LIBRARY_PATH=$(python -c "import os, nvidia.cublas.lib as a, nvidia.cudnn.lib as b; '
+                'print(a.__path__[0] + \':\' + b.__path__[0])"):$LD_LIBRARY_PATH\n'
                 f'python -m pipeline.distill --me /content/me_raw --out {REMOTE} --n {a.n} --text_shards {a.shards} 2>&1')
         say('distill running')
         run = subprocess.Popen([C, 'exec', '-s', s, '--timeout', '0'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
