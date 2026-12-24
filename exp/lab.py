@@ -28,7 +28,8 @@ C_VOCAB = 2051
 # ---------------------------------------------------------------- variants
 BASE = dict(layout='flat', n_layer=8, n_head=8, n_embd=512, mlp='gelu', norm='ln', pos='learned', qk_norm=False,
             bias=True, n_unique=0, n_cb=8, delay=False, depth_layers=0, depth_dim=256, cb0_weight=1.0, cb_loss=False,
-            block=2048, batch=16, steps=6000, lr=1e-3, min_lr=1e-4, warmup=300, wd=0.1, data_files=5, seed=1337, dropout=0.0)
+            block=2048, batch=16, steps=6000, lr=1e-3, min_lr=1e-4, warmup=300, wd=0.1, data_files=20, seed=1337, dropout=0.0,
+            order=None, docmask=False, text_drop=0.0, opt='adamw', muon_lr=0.02)
 FRAME = dict(layout='frame', block=512, batch=12)          # ~the same audio per step as flat 2048 x 16
 VARIANTS = {
     'base':        {},                                                     # GPT-2 small body scaled down: the control
@@ -47,6 +48,13 @@ VARIANTS = {
     'wide':        dict(n_layer=4, n_embd=704, n_head=11),                 # same params, shallower and wider
     'loop':        dict(n_unique=2),                                       # 2 blocks run 4 times: 8 layers of compute, 1/4 the params
     'loop_wide':   dict(n_unique=2, n_embd=1024, n_head=16),               # looped, with the params spent on width
+    'repeat2':     dict(order=[0, 0, 1, 1, 2, 2, 3, 3]),                    # 4 blocks, each run twice in a row: same compute, half the params
+    'loop_mid':    dict(order=[0, 1, 2, 1, 2, 1, 2, 3]),                    # own first and last block, middle pair looped 3 times
+    'twice':       dict(order=[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]),  # all 8 blocks run twice: same params, 2x compute
+    # training method
+    'docmask':     dict(docmask=True),                                     # a sample sees only itself in a packed row, positions restart at 0
+    'cfg':         dict(text_drop=0.1),                                    # hide text in 10% of samples -> classifier-free guidance at sampling
+    'muon':        dict(opt='muon'),                                       # Muon for hidden matrices, AdamW for the rest
     # the codec side
     'cb4':         dict(n_cb=4),                                           # only Mimi's first 4 codebooks (half the tokens)
     # one position per audio frame instead of one per token (8x shorter sequences)
@@ -55,8 +63,9 @@ VARIANTS = {
     'frame_depth': dict(FRAME, depth_layers=2),                            # small depth transformer per frame (Moshi / RQ-Transformer)
     'frame_depth_modern': dict(FRAME, depth_layers=2, mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False),
     # data
-    'data_1':      dict(data_files=1),                                     # ~9 h of speech
-    'data_20':     dict(data_files=20),                                    # ~180 h of speech
+    'data_1':      dict(data_files=1),                                     # ~3.6 h of speech (base uses 20 files = ~71 h)
+    'data_5':      dict(data_files=5),                                     # ~18 h
+    'data_100':    dict(data_files=100),                                   # all 356 h
 }
 
 def get_cfg(name, **over):
@@ -81,13 +90,18 @@ class Attn(nn.Module):
         s.nh, s.rope, s.drop = nh, c['pos'] == 'rope', c['dropout']
         s.qn = nn.RMSNorm(d // nh) if c['qk_norm'] else None
         s.kn = nn.RMSNorm(d // nh) if c['qk_norm'] else None
-    def forward(s, x, rope, cache, pos0):
+    def forward(s, x, rope, cache, pos0, mask=None):
+        # pos0: int offset, or a (B, T) tensor of positions (packed rows with per-sample positions). mask: (B, 1, T, T) bool
         B, T, C = x.shape
         q, k, v = s.qkv(x).view(B, T, 3, s.nh, C // s.nh).permute(2, 0, 3, 1, 4)
         if s.qn is not None: q, k = s.qn(q), s.kn(k)
         if s.rope:
-            cos, sin = rope[0][pos0:pos0 + T].to(q.dtype), rope[1][pos0:pos0 + T].to(q.dtype)
+            if torch.is_tensor(pos0): cos, sin = rope[0][pos0].unsqueeze(1).to(q.dtype), rope[1][pos0].unsqueeze(1).to(q.dtype)
+            else: cos, sin = rope[0][pos0:pos0 + T].to(q.dtype), rope[1][pos0:pos0 + T].to(q.dtype)
             q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if mask is not None:
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            return s.proj(y.transpose(1, 2).reshape(B, T, C))
         if cache is not None:
             if 'k' in cache: k, v = torch.cat([cache['k'], k], 2), torch.cat([cache['v'], v], 2)
             cache['k'], cache['v'] = k, v
@@ -113,25 +127,29 @@ class Block(nn.Module):
     def __init__(s, c, d, nh):
         super().__init__()
         s.n1, s.attn, s.n2, s.mlp = make_norm(c, d), Attn(c, d, nh), make_norm(c, d), MLP(c, d)
-    def forward(s, x, rope, cache, pos0):
-        x = x + s.attn(s.n1(x), rope, cache, pos0)
+    def forward(s, x, rope, cache, pos0, mask=None):
+        x = x + s.attn(s.n1(x), rope, cache, pos0, mask)
         return x + s.mlp(s.n2(x))
 
 class Trunk(nn.Module):
     # n_unique < n_layer: a looped transformer. The same n_unique blocks run n_layer / n_unique times;
     # a learned vector tells the shared blocks which pass they are on.
-    def __init__(s, c, d, L, nh, n_unique=0):
+    # order: explicit list of which block runs at each step (e.g. [0,0,1,1] = every block twice); a learned vector per step
+    # tells a block that runs more than once which time it is.
+    def __init__(s, c, d, L, nh, n_unique=0, order=None):
         super().__init__()
-        nu = n_unique or L
-        s.blocks = nn.ModuleList([Block(c, d, nh) for _ in range(nu)])
-        s.order = [i % nu for i in range(L)]
-        s.loop_emb = nn.Parameter(torch.zeros(L // nu, d)) if nu < L else None
+        if order is None:
+            nu = n_unique or L
+            order = [i % nu for i in range(L)]
+        s.order = list(order)
+        nb = max(s.order) + 1
+        s.blocks = nn.ModuleList([Block(c, d, nh) for _ in range(nb)])
+        s.step_emb = nn.Parameter(torch.zeros(len(s.order), d)) if nb < len(s.order) else None
         s.nf = make_norm(c, d)
-    def forward(s, x, rope=None, caches=None, pos0=0):
-        nu = len(s.blocks)
+    def forward(s, x, rope=None, caches=None, pos0=0, mask=None):
         for j, i in enumerate(s.order):
-            if s.loop_emb is not None and j % nu == 0: x = x + s.loop_emb[j // nu]
-            x = s.blocks[i](x, rope, None if caches is None else caches[j], pos0)
+            if s.step_emb is not None: x = x + s.step_emb[j]
+            x = s.blocks[i](x, rope, None if caches is None else caches[j], pos0, mask)
         return s.nf(x)
     def new_caches(s): return [dict() for _ in s.order]
 
@@ -157,21 +175,33 @@ class FlatLM(nn.Module):
         if c['pos'] == 'rope':
             cos, sin = rope_tables(c['block'] + 64, d // c['n_head'])
             s.register_buffer('rc', cos, persistent=False); s.register_buffer('rs', sin, persistent=False)
-        s.trunk = Trunk(c, d, c['n_layer'], c['n_head'], c['n_unique'])
+        s.trunk = Trunk(c, d, c['n_layer'], c['n_head'], c['n_unique'], c['order'])
         s.head = nn.Linear(d, s.V, bias=False)
         init_weights(s, c['n_layer'])
         s.wte.weight = s.head.weight
     def rope(s): return (s.rc, s.rs) if s.c['pos'] == 'rope' else None
-    def hidden(s, idx, caches=None, pos0=0):
+    def hidden(s, idx, caches=None, pos0=0, mask=None):
         x = s.wte(idx)
-        if s.wpe is not None: x = x + s.wpe(torch.arange(pos0, pos0 + idx.shape[1], device=idx.device))
-        return s.trunk(x, s.rope(), caches, pos0)
-    def loss(s, x, y):
+        if s.wpe is not None:
+            x = x + s.wpe(pos0 if torch.is_tensor(pos0) else torch.arange(pos0, pos0 + idx.shape[1], device=idx.device))
+        return s.trunk(x, s.rope(), caches, pos0, mask)
+    def loss(s, x, y, restricted=False):
         # y: next token, -100 where there is no loss (text). Returns mean loss and summed NLL (nats) per codebook.
-        h = s.hidden(x)
+        # restricted: score with the softmax over the next codebook only (what sampling uses), so bits compare across layouts
+        if s.c['docmask']:
+            # every BOS starts a new sample: positions restart there and attention stops at the sample's edge
+            doc = torch.cumsum((x == BOS).long(), 1)
+            ar = torch.arange(x.shape[1], device=x.device).expand_as(x)
+            start = torch.cummax(torch.where(x == BOS, ar, torch.zeros_like(ar)), 1).values
+            pos = ar - start
+            causal = torch.ones(x.shape[1], x.shape[1], dtype=torch.bool, device=x.device).tril()
+            mask = (doc.unsqueeze(2) == doc.unsqueeze(1)) & causal
+            h = s.hidden(x, None, pos, mask.unsqueeze(1))
+        else:
+            h = s.hidden(x)
         K, valid = s.K, y >= 0
         cb = torch.where(y == EOS, 0, (y - AUDIO_BASE).clamp(min=0) // CB_SIZE).clamp(max=K - 1)
-        if s.c['cb_loss']:
+        if s.c['cb_loss'] or restricted:
             # softmax over the 2048 codes of the codebook that comes next (+ EOS on codebook 0) instead of all 16k tokens
             hv, yv, cv = h[valid], y[valid], cb[valid]
             W = s.head.weight
@@ -193,14 +223,22 @@ class FlatLM(nn.Module):
         return (nll * w).sum() / w.sum(), per_cb, cnt
 
     @torch.no_grad()
-    def generate(s, prompts, max_frames, temp, top_k, gen):
+    def generate(s, prompts, max_frames, temp, top_k, gen, cfg_scale=1.0):
         # prompts: list of equal-length [BOS, tag, text..., SEP]. Returns list of (n_frames, K) code arrays.
+        # cfg_scale > 1: classifier-free guidance, logits = uncond + scale * (cond - uncond); uncond prompt = [BOS, tag, SEP]
         K, B = s.K, len(prompts)
         caches = s.trunk.new_caches()
         x = torch.tensor(prompts, device=s.head.weight.device)
         P = x.shape[1]
         n_max = min(max_frames * K, s.c['block'] - P - 1) // K * K
-        logits = s.head(s.hidden(x, caches, 0)[:, -1]).float()
+        guide = cfg_scale != 1.0
+        if guide:
+            ucaches = s.trunk.new_caches()
+            ux = torch.tensor([[p[0], p[1], SEP] for p in prompts], device=x.device)
+            ulog = s.head(s.hidden(ux, ucaches, 0)[:, -1]).float()
+        def mix(c_, u_): return u_ + cfg_scale * (c_ - u_) if guide else c_
+        clog = s.head(s.hidden(x, caches, 0)[:, -1]).float()
+        logits = mix(clog, ulog if guide else None)
         out = torch.zeros(B, n_max, dtype=torch.long, device=x.device)
         done = torch.full((B,), n_max, dtype=torch.long, device=x.device)
         for n in range(n_max):
@@ -212,7 +250,9 @@ class FlatLM(nn.Module):
             done[(tok[:, 0] == EOS) & (done == n_max)] = n
             out[:, n] = tok[:, 0]
             if bool((done < n_max).all()): break
-            logits = s.head(s.hidden(tok, caches, P + n)[:, -1]).float()
+            clog = s.head(s.hidden(tok, caches, P + n)[:, -1]).float()
+            if guide: ulog = s.head(s.hidden(tok, ucaches, 3 + n)[:, -1]).float()
+            logits = mix(clog, ulog if guide else None)
         res = []
         for i in range(B):
             m = int(done[i]) // K
@@ -232,7 +272,7 @@ class FrameLM(nn.Module):
         if c['pos'] == 'rope':
             cos, sin = rope_tables(c['block'] + 64, d // c['n_head'])
             s.register_buffer('rc', cos, persistent=False); s.register_buffer('rs', sin, persistent=False)
-        s.trunk = Trunk(c, d, c['n_layer'], c['n_head'], c['n_unique'])
+        s.trunk = Trunk(c, d, c['n_layer'], c['n_head'], c['n_unique'], c['order'])
         if c['depth_layers']:
             dd = c['depth_dim']
             cd = dict(c, pos='learned')
@@ -259,7 +299,7 @@ class FrameLM(nn.Module):
         z = z + torch.stack(prev, 1)
         z = s.depth(z)
         return torch.stack([s.heads[k](z[:, k]) for k in range(s.K)], 1)
-    def loss(s, txt, codes, tgt):
+    def loss(s, txt, codes, tgt, restricted=True):
         h = s.trunk(s.embed(txt, codes), s.rope())
         valid_pos = (tgt >= 0).any(-1)
         hv, tv = h[valid_pos], tgt[valid_pos]                                       # (N, d), (N, K)
@@ -275,7 +315,7 @@ class FrameLM(nn.Module):
         return (nll * m * w).sum() / (m * w).sum(), per_cb, cnt
 
     @torch.no_grad()
-    def generate(s, prompts, max_frames, temp, top_k, gen):
+    def generate(s, prompts, max_frames, temp, top_k, gen, cfg_scale=1.0):
         K, B, dev = s.K, len(prompts), s.heads[0].weight.device
         delay = s.c['delay']
         txt = torch.tensor(prompts, device=dev); P = txt.shape[1]
@@ -378,7 +418,9 @@ class Data:
     def __init__(s, c, samples, seed):
         s.c, s.samples, s.rng = c, samples, np.random.default_rng(seed)
         s.epoch, s.ptr, s.rows = 0, 0, None
-        if c['layout'] == 'flat': s.seqs = [flat_seq(h, k) for h, k in samples]
+        if c['layout'] == 'flat':
+            s.seqs = [flat_seq(h, k) for h, k in samples]
+            s.heads = [len(h) for h, _ in samples]
         else: s.seqs = [frame_seq(h, k, c['delay']) for h, k in samples]
         s.repack()
     def repack(s, fixed=False):
@@ -387,8 +429,11 @@ class Data:
         flat = s.c['layout'] == 'flat'
         K = s.c['n_cb']
         rows, fill = [], Bk
+        drop = s.c['text_drop'] if (flat and not fixed) else 0.0
         for i in order:
-            q = s.seqs[i]; n = len(q) if flat else len(q[0])
+            q = s.seqs[i]
+            if drop and s.rng.random() < drop: q = np.concatenate([q[:2], q[s.heads[i] - 1:]])   # [BOS, tag, SEP, audio, EOS]
+            n = len(q) if flat else len(q[0])
             if n > Bk: continue
             if fill + n > Bk:
                 rows.append(np.zeros(Bk, np.int64) if flat else
@@ -420,6 +465,32 @@ class Data:
         return sum(len(k) for _, k in s.samples) / FRAME_RATE
 
 # ---------------------------------------------------------------- training
+def newton_schulz(G, steps=5):
+    # approximately the nearest orthogonal matrix to G (Muon's update direction)
+    a, b, c = 3.4445, -4.7750, 2.0315
+    X = G.bfloat16() if G.is_cuda and torch.cuda.get_device_capability()[0] >= 8 else G.float()
+    X = X / (X.norm() + 1e-7)
+    tr = G.size(0) > G.size(1)
+    if tr: X = X.T
+    for _ in range(steps):
+        A = X @ X.T; X = a * X + (b * A + c * A @ A) @ X
+    return (X.T if tr else X).to(G.dtype)
+
+class Muon(torch.optim.Optimizer):
+    def __init__(s, params, lr=0.02, momentum=0.95, weight_decay=0.0):
+        super().__init__(params, dict(lr=lr, momentum=momentum, weight_decay=weight_decay))
+    @torch.no_grad()
+    def step(s, closure=None):
+        for g in s.param_groups:
+            for p in g['params']:
+                if p.grad is None: continue
+                st = s.state[p]
+                if 'buf' not in st: st['buf'] = torch.zeros_like(p.grad)
+                buf = st['buf']; buf.mul_(g['momentum']).add_(p.grad)
+                u = newton_schulz(p.grad.add(buf, alpha=g['momentum']))
+                if g['weight_decay']: p.mul_(1 - g['lr'] * g['weight_decay'])
+                p.add_(u, alpha=-g['lr'] * max(1.0, p.size(0) / p.size(1)) ** 0.5)
+
 def train(c, data_dir, out_dir, dev, log=print):
     torch.manual_seed(c['seed'])
     files = sorted(glob.glob(f'{data_dir}/train_*.npz'))[:c['data_files']]
@@ -430,10 +501,20 @@ def train(c, data_dir, out_dir, dev, log=print):
     n_params = sum(p.numel() for p in model.parameters())
     emb = sum(p.numel() for n, p in model.named_parameters() if any(t in n for t in ('wte', 'wpe', 'tok.', 'cbe', 'heads', 'din')))
     log(f"[{c['name']}] params {n_params / 1e6:.1f}M (body {(n_params - emb) / 1e6:.1f}M) | train {tr.audio_seconds() / 3600:.1f} h, {len(tr.rows)} rows")
-    decay = [p for p in model.parameters() if p.dim() >= 2]; nodecay = [p for p in model.parameters() if p.dim() < 2]
     fused = dev == 'cuda'
-    opt = torch.optim.AdamW([{'params': decay, 'weight_decay': c['wd']}, {'params': nodecay, 'weight_decay': 0.0}],
-                            lr=c['lr'], betas=(0.9, 0.95), eps=1e-8, fused=fused)
+    hidden_ids = set()
+    if c['opt'] == 'muon':      # Muon on the 2D weights inside the transformer blocks; embeddings, heads, norms stay on AdamW
+        for mod in model.modules():
+            if isinstance(mod, Block):
+                for p in mod.parameters():
+                    if p.dim() == 2: hidden_ids.add(id(p))
+    params = list({id(p): p for p in model.parameters()}.values())
+    decay = [p for p in params if p.dim() >= 2 and id(p) not in hidden_ids]; nodecay = [p for p in params if p.dim() < 2]
+    opts = [torch.optim.AdamW([{'params': decay, 'weight_decay': c['wd']}, {'params': nodecay, 'weight_decay': 0.0}],
+                              lr=c['lr'], betas=(0.9, 0.95), eps=1e-8, fused=fused)]
+    if hidden_ids:
+        opts.append(Muon([p for p in params if id(p) in hidden_ids], lr=c['muon_lr'], weight_decay=c['wd']))
+    base_lr = [[g['lr'] for g in o.param_groups] for o in opts]
     bf16 = dev == 'cuda' and torch.cuda.get_device_capability()[0] >= 8
     amp_dtype = torch.bfloat16 if bf16 else torch.float16
     scaler = torch.amp.GradScaler(enabled=(dev == 'cuda' and not bf16))
@@ -447,7 +528,7 @@ def train(c, data_dir, out_dir, dev, log=print):
         model.eval(); per, cnt = torch.zeros(c['n_cb'], device=dev), torch.zeros(c['n_cb'], device=dev)
         B = c['batch']
         for i in range(min(nb, len(va.rows) // B)):
-            with ac(): _, pc, cc = model.loss(*va.batch(dev, i * B))
+            with ac(): _, pc, cc = model.loss(*va.batch(dev, i * B), restricted=True)
             per += pc; cnt += cc
         model.train()
         cbl = (per / cnt.clamp(min=1)).tolist()
@@ -456,13 +537,17 @@ def train(c, data_dir, out_dir, dev, log=print):
     hist, t0, seen = [], time.time(), 0
     model.train(); recent = []
     for step in range(c['steps']):
-        for g in opt.param_groups: g['lr'] = lr_at(step)
+        f = lr_at(step) / c['lr']
+        for o, bl in zip(opts, base_lr):
+            for g, l0 in zip(o.param_groups, bl): g['lr'] = l0 * f
         b = tr.batch(dev)
         with ac(): loss, _, cnt = model.loss(*b)
-        opt.zero_grad(set_to_none=True)
-        scaler.scale(loss).backward(); scaler.unscale_(opt)
+        for o in opts: o.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        for o in opts: scaler.unscale_(o)
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        scaler.step(opt); scaler.update()
+        for o in opts: scaler.step(o)
+        scaler.update()
         seen += float(cnt[0]); recent.append(loss.item()); recent = recent[-50:]
         if (step + 1) % 100 == 0:
             el = time.time() - t0
@@ -550,7 +635,7 @@ class Scorer:
             x = torch.tensor(resample_poly(a, 2, 3).astype(np.float32), device=s.dev)[None]
             v.append(float(s.utmos(x, 16000)))
         return float(np.mean(v))
-    def score(s, model, c, out_dir, tag=MALE, temp=0.8, top_k=80, seed=0):
+    def score(s, model, c, out_dir, tag=MALE, temp=0.8, top_k=80, seed=0, cfg_scale=1.0, suffix=''):
         from jiwer import wer, cer
         model.eval()
         gen = torch.Generator(device=s.dev).manual_seed(seed)
@@ -561,7 +646,7 @@ class Scorer:
         with amp:
             for ids in groups.values():
                 prompts = [[BOS, tag] + encode_text(s.items[i]['text']) + [SEP] for i in ids]
-                for i, cd in zip(ids, model.generate(prompts, int(15 * FRAME_RATE), temp, top_k, gen)): codes[i] = cd
+                for i, cd in zip(ids, model.generate(prompts, int(15 * FRAME_RATE), temp, top_k, gen, cfg_scale)): codes[i] = cd
         gen_s = time.time() - t0
         wavs = [s.decode(cd) for cd in codes]
         audio_s = sum(len(cd) for cd in codes) / FRAME_RATE
@@ -569,10 +654,12 @@ class Scorer:
         hyps = [normalize_tr(s.transcribe(a)) or '-' for a in wavs]
         no_eos = sum(len(cd) >= int(15 * FRAME_RATE) - 1 for cd in codes)
         os.makedirs(f'{out_dir}/wav', exist_ok=True)
-        for i in range(3): save_wav(f"{out_dir}/wav/{c['name']}_{i}.wav", wavs[i])
-        demo = model.generate([[BOS, tag] + encode_text('Merhaba, bu ses sıfırdan eğitilmiş küçük bir modelden geliyor.') + [SEP]],
-                              int(15 * FRAME_RATE), temp, top_k, gen)[0]
-        save_wav(f"{out_dir}/wav/{c['name']}_demo.wav", s.decode(demo))
+        nm = c['name'] + suffix
+        for i in range(3): save_wav(f"{out_dir}/wav/{nm}_{i}.wav", wavs[i])
+        with amp:
+            demo = model.generate([[BOS, tag] + encode_text('Merhaba, bu ses sıfırdan eğitilmiş küçük bir modelden geliyor.') + [SEP]],
+                                  int(15 * FRAME_RATE), temp, top_k, gen, cfg_scale)[0]
+        save_wav(f"{out_dir}/wav/{nm}_demo.wav", s.decode(demo))
         return dict(wer=wer(refs, hyps), cer=cer(refs, hyps), utmos=s.mos(wavs), n=len(refs), no_eos=no_eos,
                     gen_rtf=gen_s / max(audio_s, 1e-6), mean_len_s=audio_s / len(codes),
                     examples=[dict(ref=r, hyp=h) for r, h in list(zip(refs, hyps))[:5]])
@@ -608,6 +695,10 @@ if __name__ == '__main__':
             if scorer is None: scorer = Scorer(a.device, a.n_sent)
             r['score'] = scorer.score(model, c, a.out)
             log(f"[{v}] score WER {r['score']['wer']:.1%} CER {r['score']['cer']:.1%} UTMOS {r['score']['utmos']:.2f} no-EOS {r['score']['no_eos']}")
+            if c['text_drop'] > 0:
+                for sc in (1.5, 2.0, 3.0):
+                    r[f'score_cfg{sc}'] = q = scorer.score(model, c, a.out, cfg_scale=sc, suffix=f'_cfg{sc}')
+                    log(f"[{v}] cfg {sc}: WER {q['wer']:.1%} CER {q['cer']:.1%} UTMOS {q['utmos']:.2f} no-EOS {q['no_eos']}")
         res = json.load(open(res_path)) if os.path.exists(res_path) else {}
         res[v] = r
         json.dump(res, open(res_path + '.part', 'w'), ensure_ascii=False, indent=1); os.replace(res_path + '.part', res_path)
