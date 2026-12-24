@@ -42,6 +42,8 @@ Long recordings are cut at pauses and transcribed with Whisper. Clips are droppe
 
 Both scripts can be stopped and run again; they continue where they stopped. `rejected.jsonl` says why each clip was dropped.
 
+On a GPU, `bash pipeline/gpu_data.sh OUT` makes both big sets in one go: ISSAI (218 h, real) to `OUT/real_issai`, then Alania files 101-654 (about 2,000 h) to `OUT/alania_more`. Decoding and checks run in parallel processes (`--workers`), Mimi on the GPU. On this 4-core CPU without a GPU, ISSAI went at 11 times real time, 78% kept (dropped: pitch between male and female 15%, noise 7%); one Alania file: 96% kept.
+
 ## 3. How much does the codec lose?
 
 `python -m pipeline.codec_ceiling --wavs DIR --voice` sends clips through Mimi and scores what comes out. No model on 8 codebooks can beat its 8-codebook row.

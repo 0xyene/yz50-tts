@@ -116,6 +116,8 @@ def test_tar_pairs(tmp_path):
             for n, d in (a if k % 2 else a[::-1]): put(n, d)
     w = Writer(str(tmp_path / 'o'), FakeMimi()); S.from_pairs(S.tar_pairs(open(p, 'rb'), 'issai', 'MIT'), w, GATES, NOLEAK)
     assert w.clips == 3 and {c[0] for c in read_shard(f'{tmp_path}/o/train_00000.npz')} == {MALE}
+    w2 = Writer(str(tmp_path / 'o2'), FakeMimi()); S.from_pairs(S.tar_pairs(open(p, 'rb'), 'issai', 'MIT'), w2, GATES, NOLEAK, workers=2)     # same in parallel
+    assert np.array_equal(np.load(f'{tmp_path}/o2/train_00000.npz')['tokens'], np.load(f'{tmp_path}/o/train_00000.npz')['tokens'])
 
 def test_licences_and_feeds(monkeypatch):
     ok = 'https://creativecommons.org/licenses/by-nc/4.0/'

@@ -109,15 +109,15 @@ def folder_items(path):
         if p.lower().endswith(AUDIO_EXT): yield dict(source=f'file:{os.path.relpath(p, path)}', licence='own recording', url='', load=lambda folder, p=p: p, captions=None)
 
 # Corpora with checked text yield (key, audio, text, tag or None, extra fields)
-def alania_pairs(shards):
+def alania_pairs(shards, config='cc-by'):
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
     for i in shards:
         with tempfile.TemporaryDirectory() as tmp:
-            p = hf_hub_download('cloud0day3/alania-synthetic-speech-tr', f'data/cc-by/train-{i:05d}.parquet', repo_type='dataset', local_dir=tmp)
+            p = hf_hub_download('cloud0day3/alania-synthetic-speech-tr', f'data/{config}/train-{i:05d}.parquet', repo_type='dataset', local_dir=tmp)
             for b in pq.ParquetFile(p).iter_batches(256, columns=['id', 'audio', 'text_spoken', 'gender', 'voice_id', 'qc_utmos', 'license']):
                 for r in b.to_pylist():
-                    yield f"alania:{r['id']}", (lambda b=r['audio']['bytes']: read_bytes(b)), r['text_spoken'], TAGS.get(r['gender']), \
+                    yield f"alania:{r['id']}", r['audio']['bytes'], r['text_spoken'], TAGS.get(r['gender']), \
                           dict(voice=r['voice_id'], utmos=r['qc_utmos'], licence=r['license'])
 def issai_pairs():
     with hf_open('issai/Turkish_Speech_Corpus', 'ISSAI_TSC_218.tar.gz') as f: yield from tar_pairs(f, 'issai', 'MIT')
@@ -132,7 +132,7 @@ def tar_pairs(f, prefix, licence):
             data = tar.extractfile(m).read()
             if other is None: half[stem] = data; continue
             text, audio = (data, other) if ext == '.txt' else (other, data)
-            yield f'{prefix}:{stem}', (lambda b=audio: read_bytes(b)), text.decode('utf-8', 'replace').strip(), None, dict(licence=licence)
+            yield f'{prefix}:{stem}', audio, text.decode('utf-8', 'replace').strip(), None, dict(licence=licence)
 def read_bytes(b):
     x, sr = sf.read(io.BytesIO(b), dtype='float32', always_2d=True)
     return resample(x.mean(1), sr)
@@ -200,19 +200,39 @@ def from_recordings(items, asr, writer, gates, leak, tag=None, hours=None, max_m
         writer.source_done(it['source']); log(f"{it['source']}: {writer.summary()}")
     writer.flush()
 
-def from_pairs(pairs, writer, gates, leak, hours=None, log=print):
-    for n, (key, load, text, tag, extra) in enumerate(pairs):
-        if hours and writer.seconds >= hours * 3600: break
-        if key in writer.done: continue
-        text, why = spoken_text(text or '')
-        if not why and leak.hit(text): why = 'benchmark sentence'
-        if not why:
-            x = trim(load())
-            if x is None: why = 'silence'
-            else: x = level(x); tag, why = check(x, text, tag, gates)
-        if why: writer.reject(key, why)
-        else: writer.add(key, x, text, tag, **extra)
-        if (n + 1) % 2000 == 0: log(writer.summary())
+def prep(job):
+    # one clip with its text: (key, audio or None, text, tag, extra, reason). No GPU models, so it can run in other processes
+    key, audio, text, tag, extra, gates = job
+    text, why = spoken_text(text or '')
+    x = None
+    if not why:
+        x = trim(read_bytes(audio) if isinstance(audio, bytes) else audio())
+        if x is None: why = 'silence'
+        else: x = level(x); tag, why = check(x, text, tag, gates)
+    return key, x, text, tag, extra, why
+
+def from_pairs(pairs, writer, gates, leak, hours=None, log=print, workers=1):
+    # pairs: (key, audio bytes or a function that loads it, text, tag or None, extra). With workers > 1 the checks run in parallel
+    # (only for gates without models: speaker and quality models stay in this process)
+    cpu = dict(gates, speaker=None, mos=None)
+    def jobs():
+        for key, audio, text, tag, extra in pairs:
+            if key in writer.done: continue
+            if leak.hit(text or ''): writer.reject(key, 'benchmark sentence'); continue
+            yield key, audio, text, tag, extra, cpu
+    pool = None
+    if workers > 1:
+        import multiprocessing as mp
+        pool = mp.get_context('fork').Pool(workers)
+    try:
+        for n, (key, x, text, tag, extra, why) in enumerate(pool.imap(prep, jobs(), chunksize=8) if pool else map(prep, jobs())):
+            if hours and writer.seconds >= hours * 3600: break
+            if not why and (gates['speaker'] or gates['mos']): tag, why = check(x, text, tag, gates)
+            if why: writer.reject(key, why)
+            else: writer.add(key, x, text, tag, **extra)
+            if (n + 1) % 2000 == 0: log(writer.summary())
+    finally:
+        if pool: pool.terminate()
     writer.flush()
 
 if __name__ == '__main__':
@@ -223,15 +243,23 @@ if __name__ == '__main__':
     ap.add_argument('--feeds', nargs='*', default=[]); ap.add_argument('--own', action='store_true', help='the feeds are yours')
     ap.add_argument('--shards', type=int, nargs=2, default=[0, 1], help='first and one past the last shard'); ap.add_argument('--lang', default='tr000')
     ap.add_argument('--path'); ap.add_argument('--tag', choices=list(TAGS))
+    ap.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 1), help='processes that decode and check clips')
+    ap.add_argument('--config', default='cc-by', choices=['cc-by', 'cc-by-sa'], help='Alania licence folder')
     ap.add_argument('--min_snr', type=float, default=20.0); ap.add_argument('--min_mos', type=float, default=2.5); ap.add_argument('--no_mos', action='store_true')
     a = ap.parse_args()
     clean = a.source == 'alania'                                 # already filtered by its authors, one voice per clip
     per_shard = 5000 if clean else 500
     writer = Writer(a.out, Mimi(), per_shard)
     leak = LeakCheck(freya_sentences())
-    gates = dict(snr=0 if clean else a.min_snr, speaker=None if clean or a.tag == 'me' else Speaker(), mos=None if clean or a.no_mos else Utmos(), min_mos=a.min_mos)
-    if a.source in ('alania', 'issai'):
-        from_pairs(alania_pairs(range(*a.shards)) if clean else issai_pairs(), writer, gates, leak, a.hours)
+    gates = dict(snr=0 if clean else a.min_snr, speaker=None if clean or a.source == 'issai' or a.tag == 'me' else Speaker(), mos=None if clean or a.no_mos else Utmos(), min_mos=a.min_mos)
+    if a.source == 'alania':
+        for i in range(*a.shards):                               # one parquet file (about 3.6 h) at a time; finished files are skipped on a rerun
+            if f'alania:{a.config}:{i}' in writer.sources: continue
+            from_pairs(alania_pairs([i], a.config), writer, gates, leak, a.hours, workers=a.workers)
+            if a.hours and writer.seconds >= a.hours * 3600: break
+            writer.source_done(f'alania:{a.config}:{i}'); writer.flush(); print(f'file {i} done |', writer.summary(), flush=True)
+    elif a.source == 'issai':
+        from_pairs(issai_pairs(), writer, gates, leak, a.hours, workers=a.workers)
     else:
         items = {'archive': lambda: archive_items(a.query), 'rss': lambda: rss_items(a.feeds, a.own),
                  'yodas': lambda: yodas_items(range(*a.shards), a.lang), 'folder': lambda: folder_items(a.path)}[a.source]()
