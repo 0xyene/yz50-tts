@@ -22,7 +22,8 @@ def alive(s):
 def acquire(s, gpus, wait):
     while True:
         for g in gpus:
-            _, o = sh([C, 'new', '-s', s, '--gpu', g], timeout=600, inp='')
+            g0, *extra = g.split('+')                    # e.g. 'A100+highmem' asks for the high-RAM machine shape
+            _, o = sh([C, 'new', '-s', s, '--gpu', g0] + (['--high-mem'] if 'highmem' in extra else []), timeout=600, inp='')
             if alive(s): say(f'got {g}'); return g
         say(f'no {"/".join(gpus)} free, retrying in {wait}s'); time.sleep(wait)
 
