@@ -14,3 +14,8 @@ Kazanan `ckpt/tts_v2_*.pt` olarak kaydedilir. Hugging Face'e yükleme kapalı ge
 Uygulamada denemek: `CKPT_PATH=/yol/tts_v2_….pt streamlit run streamlit_app.py`
 
 Notebook'lar `train/src/*.py` dosyalarından üretilir: `python train/build.py`. Model ve sözlük, uygulamayla ortak (`src/`).
+
+## Komut satırından
+
+`python train/run.py NOTEBOOK --root KLASÖR AYAR=DEĞER ...` bir notebook'u Drive bağlamadan, ayarları dışarıdan değiştirerek çalıştırır.
+`bash train/finetune_distill.sh KLASÖR` üretilen ses verisini (`tokens/me_distill`) sınar: iki fine-tune'un tek farkı bu veri; ikisi de v1 ile aynı cümlelerde ölçülür.
