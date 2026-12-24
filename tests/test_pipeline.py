@@ -113,7 +113,7 @@ def test_tar_pairs(tmp_path):
             b = io.BytesIO(); sf.write(b, resample(np.concatenate([quiet(.3), voice(2), quiet(.3)]), SR, 16000), 16000, format='WAV')
             a = (f'd/{k}.wav', b.getvalue()), (f'd/{k}.txt', f'bu bir deneme cümlesi {"abc"[k]}'.encode())
             for n, d in (a if k % 2 else a[::-1]): put(n, d)
-    w = Writer(str(tmp_path / 'o'), FakeMimi()); S.from_pairs(S.tar_pairs(str(p), 'issai', 'MIT'), w, GATES, NOLEAK)
+    w = Writer(str(tmp_path / 'o'), FakeMimi()); S.from_pairs(S.tar_pairs(open(p, 'rb'), 'issai', 'MIT'), w, GATES, NOLEAK)
     assert w.clips == 3 and {c[0] for c in read_shard(f'{tmp_path}/o/train_00000.npz')} == {MALE}
 
 def test_licences_and_feeds(monkeypatch):
@@ -123,6 +123,11 @@ def test_licences_and_feeds(monkeypatch):
     monkeypatch.setattr(S, 'get', lambda u: (feed % (f'<cc:license>{ok}</cc:license>' if 'open' in u else '')).encode())
     assert [i['url'] for i in S.rss_items(['http://open', 'http://closed'])] == ['https://x.org/1.mp3']
     assert S.parse_captions({'a-b-00001-00000150-00000420': 'merhaba'}) == [(1.5, 4.2, 'merhaba')]
+
+def test_captions():
+    caps = [(0, 2, 'Merhaba arkadaşlar.'), (2, 5, 'Bugün hava çok güzel,'), (5, 8, 'dışarı çıkalım.')]
+    assert S.caption_text(caps, 2.5, 7) == 'Bugün hava çok güzel, dışarı çıkalım.' and S.caption_text(caps, 7, 15) is None and S.caption_text(caps, 20, 25) is None
+    assert S.cer_inside(S.caption_text(caps, 1, 7), 'hava çok güzel dışarı') == 0 < 0.5 < S.cer_inside('Bugün hava çok güzel', 'Yarın pazara gideriz')
 
 def test_archive(monkeypatch):
     pages = {'1': [dict(identifier='book', licenseurl='http://creativecommons.org/publicdomain/mark/1.0/'), dict(identifier='nd', licenseurl='https://creativecommons.org/licenses/by-nd/4.0/')], '2': []}

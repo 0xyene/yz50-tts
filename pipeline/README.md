@@ -31,7 +31,7 @@ To train on it: `EXTRA = [(f'{ROOT}/tokens/me_read', 20), (f'{ROOT}/tokens/me_di
 
 | Source | What | Licence |
 |---|---|---|
-| `alania --shards 101 342` | the rest of the pretraining corpus (synthetic) | CC BY 4.0 |
+| `alania --shards 101 655` | the rest of the pretraining corpus (synthetic) | CC BY 4.0 |
 | `issai` | Turkish Speech Corpus, 218 h, real | MIT |
 | `yodas --shards 0 N` | Creative Commons YouTube speech with captions, real | CC BY 3.0 |
 | `archive` | archive.org audio, including LibriVox | only open licences |
@@ -42,4 +42,13 @@ Long recordings are cut at pauses and transcribed with Whisper. Clips are droppe
 
 Both scripts can be stopped and run again; they continue where they stopped. `rejected.jsonl` says why each clip was dropped.
 
-Tests (no GPU, no downloads): `python -m pytest tests`. The downloads, VoxCPM2, Whisper and the voice and quality models have not been run yet, and the limits for noise, two voices and quality are first guesses to check on the first 100 clips.
+## 3. How much does the codec lose?
+
+`python -m pipeline.codec_ceiling --wavs DIR --voice` sends real clips through Mimi and scores what comes out. No model on 8 codebooks can beat its 8-codebook row.
+First small measurement (18 real YouTube clips from 6 videos, Whisper small, CPU): 14.0% of characters change with 8 codebooks, 5.8% with 16. To repeat with Whisper large-v3 and Alperen's recordings.
+
+## What has been tested
+
+Tests (no GPU, no downloads): `python -m pytest tests`.
+Run on real data: YODAS2 download, cutting, Whisper small, the caption check, Mimi, shard files (2 videos, 12 of 37 clips kept; the rest had background noise or music). The archive.org search.
+Not run yet: VoxCPM2 and XTTS, the voice and quality models, ISSAI, Alania and archive.org audio downloads. The limits for noise, two voices and quality are first guesses to check on the first 100 clips.

@@ -4,7 +4,7 @@
 #   python -m pipeline.scrape --source rss --feeds https://.../feed.xml --out ...           # podcasts whose feed states an open licence
 #   python -m pipeline.scrape --source yodas --shards 0 2 --out ...                         # YODAS2: Creative Commons YouTube speech
 #   python -m pipeline.scrape --source issai --out ...                                      # ISSAI Turkish Speech Corpus (MIT, 218 h)
-#   python -m pipeline.scrape --source alania --shards 101 342 --out ...                    # the rest of the pretraining corpus
+#   python -m pipeline.scrape --source alania --shards 101 655 --out ...                    # the rest of the pretraining corpus
 #   python -m pipeline.scrape --source folder --path my_audio/ --tag me --out ...           # your own recordings
 #
 # Long recordings (archive, rss, yodas, folder): cut at pauses -> Whisper writes the text -> gates -> Mimi tokens.
@@ -81,20 +81,22 @@ def rss_items(feeds, own=False):
             url = e.attrib['url']
             yield dict(source=f'rss:{url}', licence=lic, url=url, load=lambda folder, url=url: download(url, folder), captions=None)
 
+def hf_open(repo, path):
+    # read a dataset file while it downloads, so a 21 GB archive needs no disk space
+    from huggingface_hub import HfFileSystem
+    return HfFileSystem().open(f'datasets/{repo}/{path}', 'rb', block_size=32 << 20)
+
 def yodas_items(shards, lang='tr000'):
     # tr000: captions written by people, tr100: automatic captions. Either way Whisper must agree with them
-    from huggingface_hub import hf_hub_download
     for i in shards:
-        with tempfile.TemporaryDirectory() as tmp:
-            f = lambda p: hf_hub_download('espnet/yodas2', f'data/{lang}/{p}', repo_type='dataset', local_dir=tmp)
-            caps = {o['audio_id']: parse_captions(o['text']) for o in json.load(open(f(f'text/{i:08d}.json'), encoding='utf-8'))}
-            with tarfile.open(f(f'audio/{i:08d}.tar.gz')) as tar:
-                for m in tar:
-                    vid = os.path.splitext(os.path.basename(m.name))[0]
-                    if not m.isfile() or not caps.get(vid): continue
-                    def load(folder, m=m):
-                        p = f'{folder}/audio.wav'; open(p, 'wb').write(tar.extractfile(m).read()); return p
-                    yield dict(source=f'yodas:{vid}', licence='CC BY 3.0 (YouTube)', url=f'https://www.youtube.com/watch?v={vid}', load=load, captions=caps[vid])
+        with hf_open('espnet/yodas2', f'data/{lang}/text/{i:08d}.json') as f: caps = {o['audio_id']: parse_captions(o['text']) for o in json.load(f)}
+        with hf_open('espnet/yodas2', f'data/{lang}/audio/{i:08d}.tar.gz') as f, tarfile.open(fileobj=f, mode='r|gz') as tar:
+            for m in tar:
+                vid = os.path.splitext(os.path.basename(m.name))[0]
+                if not m.isfile() or not caps.get(vid): continue
+                def load(folder, m=m):                           # must be called before the next item is asked for
+                    p = f'{folder}/audio.wav'; open(p, 'wb').write(tar.extractfile(m).read()); return p
+                yield dict(source=f'yodas:{vid}', licence='CC BY 3.0 (YouTube)', url=f'https://www.youtube.com/watch?v={vid}', load=load, captions=caps[vid])
 def parse_captions(d):
     # {"<video>-<number>-<start>-<end>": text}, times in 1/100 s
     out = []
@@ -118,14 +120,10 @@ def alania_pairs(shards):
                     yield f"alania:{r['id']}", (lambda b=r['audio']['bytes']: read_bytes(b)), r['text_spoken'], TAGS.get(r['gender']), \
                           dict(voice=r['voice_id'], utmos=r['qc_utmos'], licence=r['license'])
 def issai_pairs():
-    from huggingface_hub import HfApi, hf_hub_download
-    for name in sorted(HfApi().list_repo_files('issai/Turkish_Speech_Corpus', repo_type='dataset')):
-        if not re.search(r'\.(tar|tar\.gz|tgz)$', name): continue
-        with tempfile.TemporaryDirectory() as tmp:
-            yield from tar_pairs(hf_hub_download('issai/Turkish_Speech_Corpus', name, repo_type='dataset', local_dir=tmp), 'issai', 'MIT')
-def tar_pairs(path, prefix, licence):
+    with hf_open('issai/Turkish_Speech_Corpus', 'ISSAI_TSC_218.tar.gz') as f: yield from tar_pairs(f, 'issai', 'MIT')
+def tar_pairs(f, prefix, licence):
     # a.wav + a.txt side by side, in any order inside the archive
-    with tarfile.open(path) as tar:
+    with tarfile.open(fileobj=f, mode='r|gz') as tar:
         half = {}
         for m in tar:
             stem, ext = os.path.splitext(m.name)
@@ -147,7 +145,20 @@ def one_voice(x, speaker, limit=0.70):
     return float(speaker(x[:h]) @ speaker(x[h:])) >= limit
 
 def caption_text(caps, a, b):
-    return ' '.join(t for s, e, t in caps if a <= (s + e) / 2 <= b)
+    # captions touching this piece, or None if they cover less than half of it (many videos caption only the title)
+    near = [(s, e, t) for s, e, t in caps if e > a and s < b]
+    if sum(min(e, b) - max(s, a) for s, e, _ in near) < 0.5 * (b - a): return None
+    return ' '.join(t for _, _, t in near)
+
+def cer_inside(caption, text):
+    # share of `text` not found in the best matching stretch of the caption, which may start earlier and end later
+    c, t = plain(caption), plain(text)
+    prev = [0] * (len(c) + 1)
+    for i, x in enumerate(t, 1):
+        cur = [i]
+        for j, y in enumerate(c, 1): cur.append(min(prev[j] + 1, cur[-1] + 1, prev[j - 1] + (x != y)))
+        prev = cur
+    return min(prev) / max(1, len(t))
 
 def check(x, text, tag, gates):
     # (tag, None) or (None, reason). Cheap checks first
@@ -180,7 +191,7 @@ def from_recordings(items, asr, writer, gates, leak, tag=None, hours=None, max_m
             if why: writer.reject(key, why, text=r['text']); continue
             if it['captions']:
                 c = caption_text(it['captions'], a, b)
-                if cer(c, text) > 0.3: writer.reject(key, 'caption disagrees', text=text, caption=c); continue
+                if c is not None and cer_inside(c, text) > 0.2: writer.reject(key, 'caption disagrees', text=text, caption=c); continue
             if leak.hit(text): writer.reject(key, 'benchmark sentence'); continue
             t, why = check(s, text, tag, gates)
             if why: writer.reject(key, why, text=text); continue
