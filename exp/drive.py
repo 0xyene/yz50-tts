@@ -10,7 +10,10 @@ C = os.path.expanduser('~/.local/bin/colab')
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 def sh(cmd, timeout=None, inp=None):
-    r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout, input=inp)
+    try:
+        r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout, input=inp)
+    except subprocess.TimeoutExpired:
+        return 124, 'timeout'                         # a Colab request can hang for good; give up on it and try again
     return r.returncode, r.stdout + r.stderr
 
 def say(m): print(time.strftime('%H:%M:%S'), m, flush=True)
