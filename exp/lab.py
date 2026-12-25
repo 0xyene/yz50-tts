@@ -66,6 +66,13 @@ VARIANTS = {
     'data_1':      dict(data_files=1),                                     # ~3.6 h of speech (base uses 20 files = ~71 h)
     'data_5':      dict(data_files=5),                                     # ~18 h
     'data_100':    dict(data_files=100),                                   # all 356 h
+    # round 2: does RoPE alone rescue the per-frame layouts? and do the winners add up?
+    'frame_depth_rope': dict(FRAME, depth_layers=2, pos='rope'),
+    'frame_delay_rope': dict(FRAME, delay=True, pos='rope'),
+    'modern_cfg':  dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1),
+    'modern_cfg_repeat2': dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1,
+                               order=[0, 0, 1, 1, 2, 2, 3, 3]),
+    'modern_cfg_3x': dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, steps=18000),
 }
 
 def get_cfg(name, **over):
@@ -314,6 +321,7 @@ class FrameLM(nn.Module):
 
     @torch.no_grad()
     def generate(s, prompts, max_frames, temp, top_k, gen, cfg_scale=1.0):
+        # (classifier-free guidance is implemented for the flat layout only; frame models ignore cfg_scale)
         K, B, dev = s.K, len(prompts), s.heads[0].weight.device
         delay = s.c['delay']
         txt = torch.tensor(prompts, device=dev); P = txt.shape[1]
@@ -687,7 +695,25 @@ if __name__ == '__main__':
     ap.add_argument('--steps', type=int); ap.add_argument('--data_files', type=int)
     ap.add_argument('--n_sent', type=int, default=100); ap.add_argument('--no_score', action='store_true')
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    ap.add_argument('--rescore', action='store_true', help='score saved {out}/{variant}.pt again (finalists): --n_sent, --seeds, --cfg')
+    ap.add_argument('--seeds', type=int, nargs='+', default=[0]); ap.add_argument('--cfg', type=float, nargs='+', default=[1.0])
     a = ap.parse_args()
+    if a.rescore:
+        scorer, path = Scorer(a.device, a.n_sent), f'{a.out}/rescore.json'
+        out = json.load(open(path)) if os.path.exists(path) else {}
+        for v in a.variant:
+            ck = torch.load(f'{a.out}/{v}.pt', map_location=a.device, weights_only=False)
+            model = build_model(ck['cfg']).to(a.device); model.load_state_dict(ck['model'])
+            for g in a.cfg:
+                for sd in a.seeds:
+                    key = f'{v}|cfg{g}|seed{sd}|n{a.n_sent}'
+                    if key in out: continue
+                    r = scorer.score(model, ck['cfg'], a.out, seed=sd, cfg_scale=g, suffix=f'_r{g}_{sd}')
+                    out[key] = {k: r[k] for k in ('wer', 'cer', 'utmos', 'no_eos', 'mean_len_s', 'gen_rtf')}
+                    print(f"[{v}] rescore cfg {g} seed {sd}: WER {r['wer']:.1%} CER {r['cer']:.1%} UTMOS {r['utmos']:.2f}", flush=True)
+                    json.dump(out, open(path, 'w'), indent=1)
+            del model; torch.cuda.empty_cache() if a.device == 'cuda' else None
+        sys.exit(0)
     if a.device == 'cuda':
         torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
     os.makedirs(a.out, exist_ok=True)
