@@ -24,6 +24,10 @@ def test_text():
     for bad in ['Saat 12:30 oldu', '3,5 lira', 'a@b.com', 'Привет dünya', '007 geldi', '', '...', 'evet evet evet evet evet']: assert spoken_text(bad)[1], bad
     assert cer('Merhaba, dünya!', 'merhaba dünya') == 0 and cer('IŞIK', 'ışık') == 0 and cer('20 lira', 'yirmi lira') == 0
     assert cer('Üçüncü kata çıkın.', '3. kata çıkın') == 0 and cer('Lig tv izle', 'LigTV izle') == 0 and cer('Yüzde kırk ikisi otuz bin yüz lira', "%42'si 30.100 lira") < 0.06 and cer('Numaram üç. Tamam.', 'Numaram 3. Tamam.') == 0
+    said = [("cehepe'de", "CHP'de"), ("segeka'ya göre", "SGK'ya göre"), ('yüzde iki virgül dokuzluk', "%2,9'luk"), ('beş yüz miligram', '500 mg'), ('dokuz virgül sıfır sıfır lira', '9,00 TL'),
+            ('sıfır iki Eylül iki bin yirmi dört', '02.09.2024'), ('bir virgül altmış sekiz', '1,68')]
+    assert all(cer(r, h) == 0 for r, h in said), [(r, h, cer(r, h)) for r, h in said]
+    assert min(cer('cehepe', 'MHP'), cer('yüzde iki virgül dokuz', '%2,8'), cer('on dört ocak', '15 ocak')) > 0.05      # wrong words still fail the 5% limit
 
 def test_leak():
     l = LeakCheck(['Bugün hava çok güzel ve sıcak olacak.', 'Tamam.'])

@@ -57,10 +57,31 @@ def edit_distance(a, b):
         prev = cur
     return prev[-1]
 
+_LETTER = dict(zip('abcçdefgğhıijklmnoöprsştuüvyzwxq', 'a be ce çe de e fe ge ğe he ı i je ke le me ne o ö pe re se şe te u ü ve ye ze ve iks kû'.split()))
+_UNIT = dict(mg='miligram', kg='kilogram', gr='gram', km='kilometre', cm='santimetre', mm='milimetre', ml='mililitre', gb='gigabayt', mb='megabayt', tb='terabayt',
+             tl='lira')
+_MONTH = 'Ocak Şubat Mart Nisan Mayıs Haziran Temmuz Ağustos Eylül Ekim Kasım Aralık'.split()
+def number_words(d):
+    # "02" -> "sıfır iki", "00" -> "sıfır sıfır"
+    z = len(d) - len(d.lstrip('0')) if d.strip('0') else len(d) - 1
+    return ' '.join(['sıfır'] * z + [digits_to_words(int(d))])
+
+def spoken_forms(t):
+    # ways to read aloud what a recogniser wrote: it writes "9,2 mg", "02.09.2024" and "CHP" where the speaker said the words.
+    # K is read "ke" or "ka" in abbreviations, so there are up to two forms
+    t = re.sub(r'\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b', lambda m: f'{m[1]} {_MONTH[int(m[2]) - 1]} {m[3]}' if 1 <= int(m[2]) <= 12 else m[0], t)
+    t = re.sub(r'%\s*(?=\d)', 'yüzde ', t); t = re.sub(r'\d{1,3}(\.\d{3})+\b', lambda m: m[0].replace('.', ''), t)
+    t = re.sub(r'(\d+),(\d+)', lambda m: f'{number_words(m[1])} virgül {number_words(m[2])}', t)
+    t = re.sub(r'(?<=\d):(?=\d)', ' ', t)
+    t = re.sub(r'\b0\d*', lambda m: number_words(m[0]), t)
+    t = re.sub(r'\b(' + '|'.join(_UNIT) + r')\b', lambda m: _UNIT[m[0].lower()], t, flags=re.I)
+    def letters(t, k): return re.sub(r'\b[A-ZÇĞİÖŞÜ]{2,5}\b', lambda m: ''.join(k if c == 'K' else _LETTER['i' if c == 'İ' else 'ı' if c == 'I' else c.lower()] for c in m[0]), t)
+    return {letters(t, 'ke'), letters(t, 'ka')}
+
 def cer(ref, hyp):
-    # spaces do not count: "lig tv" and "LigTV" sound the same
-    r, h = plain(ref).replace(' ', ''), plain(hyp).replace(' ', '')
-    return edit_distance(r, h) / max(1, len(r))
+    # spaces do not count: "lig tv" and "LigTV" sound the same. The recogniser's text is compared as written and as read aloud
+    r = plain(ref).replace(' ', '')
+    return min(edit_distance(r, plain(h).replace(' ', '')) for h in {hyp} | spoken_forms(hyp)) / max(1, len(r))
 
 class LeakCheck:
     # keeps benchmark and validation sentences out of the training text: same sentence, or a shared run of 5 words
@@ -243,9 +264,9 @@ def read_shard(path):
 class Writer:
     # Clips collect in memory and land as train_00000.npz + train_00000.jsonl (one line per clip: source, scores).
     # Stop at any time and run again: clips in finished shards and rejected clips are skipped.
-    def __init__(s, out, mimi, per_shard=500, batch=32):
+    def __init__(s, out, mimi, per_shard=500, batch=32, group=32):
         os.makedirs(out, exist_ok=True)
-        s.out, s.mimi, s.per_shard, s.batch = out, mimi, per_shard, batch
+        s.out, s.mimi, s.per_shard, s.batch, s.group = out, mimi, per_shard, batch, group
         s.wait, s.buf, s.done, s.sources, s.new_sources = [], [], set(), set(), []
         s.clips, s.seconds, s.reasons = 0, 0.0, collections.Counter()
         shards = sorted(glob.glob(f'{out}/train_*.npz')); s.next = 0
@@ -274,7 +295,8 @@ class Writer:
     def _encode(s):
         if not s.wait: return
         order = sorted(s.wait, key=lambda w: len(w[1]))
-        for (key, x, text, tag, meta), c in zip(order, s.mimi.encode([w[1] for w in order])):
+        codes = [c for i in range(0, len(order), s.group) for c in s.mimi.encode([w[1] for w in order[i:i + s.group]])]     # similar lengths together
+        for (key, x, text, tag, meta), c in zip(order, codes):
             s.buf.append((sequence(text, tag, c), dict(key=key, tag=int(tag), seconds=round(len(x) / SR, 2), text=text, **meta)))
         s.wait = []
     def flush(s):
