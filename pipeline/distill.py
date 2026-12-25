@@ -131,7 +131,19 @@ def pick_sentences(rows, n, leak, min_chars=15, max_chars=180, seed=0):
     return out
 
 # ---------------------------------------------------------------- the loop
-def distill(items, teacher, refs, voice, asr, writer, max_cer=0.05, tries=3, listen=20, log=print):
+def slow_down(x, speed):
+    # same pitch and voice, slower pace (WSOLA). speed 0.87: 13% longer
+    from audiotsm import wsola
+    from audiotsm.io.array import ArrayReader, ArrayWriter
+    w = ArrayWriter(1); wsola(1, speed=speed).run(ArrayReader(np.asarray(x, np.float32)[None]), w)
+    return w.data[0].astype(np.float32)
+
+def untried(items, folder):
+    # the items an earlier run in `folder` neither kept nor rejected
+    keys = {m['key'] for p in glob.glob(f'{folder}/train_*.jsonl') + [f'{folder}/rejected.jsonl'] for m in Writer._lines(p)}
+    return [it for it in items if str(it['id']) not in keys]
+
+def distill(items, teacher, refs, voice, asr, writer, max_cer=0.05, tries=3, listen=20, log=print, speed=1.0):
     t0, made = time.time(), 0.0
     os.makedirs(f'{writer.out}/listen', exist_ok=True)
     stats = collections.defaultdict(list)
@@ -145,6 +157,7 @@ def distill(items, teacher, refs, voice, asr, writer, max_cer=0.05, tries=3, lis
             y, sr = teacher.speak(it['text'], ref, seed)
             made += len(y) / sr
             x = trim(resample(y, sr)); why, sim, c = 'silence', None, None
+            if x is not None and speed != 1: x = slow_down(x, speed)       # before the checks, so they judge what is kept
             if x is not None:
                 x = level(x); why = clip_problem(x, it['text'])
             if why is None:
@@ -156,7 +169,7 @@ def distill(items, teacher, refs, voice, asr, writer, max_cer=0.05, tries=3, lis
             if why is None: break
             fails.append(why)
         if why is None:
-            writer.add(key, x, it['text'], ME, cat=it['cat'], cer=round(c, 4), sim=round(sim, 4), ref=os.path.basename(ref), tries=k + 1)
+            writer.add(key, x, it['text'], ME, cat=it['cat'], cer=round(c, 4), sim=round(sim, 4), ref=os.path.basename(ref), tries=k + 1, **({'speed': speed} if speed != 1 else {}))
             if len(glob.glob(f'{writer.out}/listen/*.wav')) < listen: sf.write(f"{writer.out}/listen/{len(glob.glob(f'{writer.out}/listen/*.wav')):02d}.wav", x, SR)
         else: writer.reject(key, why, text=it['text'], fails=fails)
         if (n + 1) % 50 == 0:
@@ -211,6 +224,8 @@ if __name__ == '__main__':
     ap.add_argument('--texts', help='jsonl or json list with id, text, cat; default: Alania shards that pretraining did not use')
     ap.add_argument('--text_shards', type=int, nargs=2, default=[101, 105]); ap.add_argument('--max_cer', type=float, default=0.05)
     ap.add_argument('--whisper', default='large-v3-turbo')
+    ap.add_argument('--speed', type=float, default=1.0, help='0.87 slows VoxCPM2 to Alperen\'s pace (20.5 against 17.7 characters/s); needs pip install audiotsm')
+    ap.add_argument('--after', metavar='DIR', help='skip the sentences an earlier run in DIR already tried, so a new --out holds only new ones')
     ap.add_argument('--prep_lora', metavar='VOXCPM2_FOLDER', help='only write the LoRA training files to --out and stop')
     a = ap.parse_args()
     mimi = Mimi()
@@ -227,7 +242,8 @@ if __name__ == '__main__':
     voice = Voice(clips, Speaker())
     print(f'real recordings: similarity median {np.median(voice.real):.3f}, a clip needs {dict(zip(voice.lens, np.round(voice.mins, 3)))} by seconds')
     writer = Writer(a.out, mimi, per_shard=100)                  # small files: a stopped Colab loses little
+    if a.after: items = untried(items, a.after); print(f'{len(items)} sentences not tried in {a.after}')
     with tempfile.TemporaryDirectory() as tmp:
         refs = references(clips, voice, tmp)
         teacher = VoxCPM2(a.lora) if a.teacher == 'voxcpm2' else XTTS()
-        distill(items, teacher, refs, voice, Whisper(a.whisper), writer, a.max_cer)
+        distill(items, teacher, refs, voice, Whisper(a.whisper), writer, a.max_cer, speed=a.speed)

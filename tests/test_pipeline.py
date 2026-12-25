@@ -89,6 +89,10 @@ def test_distill(tmp_path):
     (tag, text, codes), = [c for c in read_shard(f'{tmp_path}/out/train_00000.npz') if 'iki' in c[1]]
     assert tag == ME and abs(len(codes) / FRAME_RATE - 2.2) < 0.15 and len(glob.glob(f'{tmp_path}/out/listen/*.wav')) == 2
     n = sum(said.values()); D.distill(items, Teacher(), refs, v, None, Writer(str(tmp_path / 'out'), FakeMimi())); assert sum(said.values()) == n
+    left = D.untried(items, str(tmp_path / 'out')); assert left == []                                     # every sentence was tried
+    w2 = Writer(str(tmp_path / 'slow'), FakeMimi()); D.distill(items[2:3], Teacher(), refs, v, lambda x: dict(text=Teacher.now), w2, speed=0.87)
+    (_, _, slow), = read_shard(f'{tmp_path}/slow/train_00000.npz')
+    assert abs(len(slow) / len(codes) - 1 / 0.87) < 0.06 and json.loads(open(f'{tmp_path}/slow/train_00000.jsonl').readline())['speed'] == 0.87
     D.prep_lora(clips, str(tmp_path / 'lora'), '/m'); assert len(open(tmp_path / 'lora/train.jsonl').readlines()) == 20
 
 def test_me_recordings(tmp_path):

@@ -23,6 +23,9 @@ VoxCPM2 speaks new Turkish sentences with Alperen's recordings as the reference.
 `--me` also takes the raw recordings (`metadata.jsonl`, `sentences.json`, wavs), which are better references than the Mimi copies in `me_read`.
 If the voice gate rejects many clips, train a LoRA on the recordings first: `--prep_lora <VoxCPM2 folder> --out lora/`, then VoxCPM's `scripts/train_voxcpm_finetune.py`, then `--lora lora/ckpt/latest`.
 
+**Speaking rate.** The clone talks about 16% faster than Alperen: median 20.5 characters per second over the 1,882 kept clips against 17.7 in their own recordings (silence trimmed), the same for all 6 references. `--speed 0.87` slows each clip down (WSOLA: same pitch and voice) before the checks. On 8 test sentences it gave 18.3 characters/s with the same word errors and voice similarity (0.965 against 0.962). Asking VoxCPM2 itself to speak slower, with "(slightly slower, calm tone)" before the text, only reached 19.4 and sometimes skipped words.
+For the rest of the 8,000: `python -m pipeline.distill ... --n 8000 --speed 0.87 --after $D/tokens/me_distill --out $D/tokens/me_distill_slow` (needs `pip install audiotsm`). `--after` skips the 2,000 sentences already tried, so the two folders can be compared in training.
+
 To train on it: `EXTRA = [(f'{ROOT}/tokens/me_read', 20), (f'{ROOT}/tokens/me_distill', 1)]` in `v2_1_finetune_clean`.
 
 ## 2. Scraping: real Turkish speech
