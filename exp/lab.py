@@ -511,6 +511,9 @@ def train(c, data_dir, out_dir, dev, log=print):
     tr = Data(c, load_samples(files, c['n_cb']), c['seed'])
     va = Data(c, load_samples([f'{data_dir}/val.npz'], c['n_cb']), 0); va.repack(fixed=True)
     model = build_model(c).to(dev)
+    if c.get('init'):                       # fine-tune: start from saved weights (a lab checkpoint)
+        model.load_state_dict({k: v.float() for k, v in torch.load(c['init'], map_location=dev, weights_only=False)['model'].items()})
+        log(f"[{c['name']}] initial weights: {c['init']}")
     n_params = sum(p.numel() for p in model.parameters())
     emb = sum(p.numel() for n, p in model.named_parameters() if any(t in n for t in ('wte', 'wpe', 'tok.', 'cbe', 'heads', 'din')))
     log(f"[{c['name']}] params {n_params / 1e6:.1f}M (body {(n_params - emb) / 1e6:.1f}M) | train {tr.audio_seconds() / 3600:.1f} h, {len(tr.rows)} rows")
@@ -571,6 +574,9 @@ def train(c, data_dir, out_dir, dev, log=print):
         for o in opts: scaler.step(o)
         scaler.update()
         seen += float(cnt[0]); recent.append(loss.item()); recent = recent[-50:]
+        if c.get('save_every') and (step + 1) % c['save_every'] == 0:   # small bf16 snapshots for picking a step later
+            torch.save(dict(model={k: v.to(torch.bfloat16) for k, v in model.state_dict().items()}, cfg=c, step=step + 1),
+                       f"{out_dir}/{c['name']}_step{step + 1:05d}.pt")
         if (step + 1) % 100 == 0:
             el = time.time() - t0
             log(f"[{c['name']}] step {step + 1}/{c['steps']} loss {np.mean(recent):.3f} gn {float(gn):.2f} | {el / 60:.1f} min | audio seen {seen / FRAME_RATE / 3600:.1f} h")
