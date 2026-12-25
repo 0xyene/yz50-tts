@@ -44,7 +44,7 @@ def pull(s, remote, local, names):
             for suf in ['_0', '_1', '_2', '_demo'] + [f'_cfg{x}_{i}' for x in (1.5, 2.0, 3.0) for i in ('0', 'demo')]:
                 f = f'{local}/wav/{v}{suf}.wav'
                 if not os.path.exists(f): sh([C, 'download', '-s', s, f'{remote}/wav/{v}{suf}.wav', f], timeout=300, inp='')
-    sh(['rclone', 'copy', local, 'gdrive:yz50-demo-day/experiments/lab'], timeout=900)
+    # (no Drive copy from the Mac: its rclone has read-only Drive access; browser sessions write to Drive directly)
     return done
 
 if __name__ == '__main__':
