@@ -29,7 +29,7 @@ C_VOCAB = 2051
 BASE = dict(layout='flat', n_layer=8, n_head=8, n_embd=512, mlp='gelu', norm='ln', pos='learned', qk_norm=False,
             bias=True, n_unique=0, n_cb=8, delay=False, depth_layers=0, depth_dim=256, cb0_weight=1.0, cb_loss=False,
             block=2048, batch=16, steps=6000, lr=1e-3, min_lr=1e-4, warmup=300, wd=0.1, data_files=20, seed=1337, dropout=0.0,
-            order=None, docmask=False, text_drop=0.0, opt='adamw', muon_lr=0.02)
+            order=None, docmask=False, text_drop=0.0, opt='adamw', muon_lr=0.02, n_evals=6)
 FRAME = dict(layout='frame', block=512, batch=12)          # ~the same audio per step as flat 2048 x 16
 VARIANTS = {
     'base':        {},                                                     # GPT-2 small body scaled down: the control
@@ -77,6 +77,9 @@ VARIANTS = {
     'best':        dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon'),
     'best_3x':     dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon', steps=18000),
     'best_frame':  dict(FRAME, depth_layers=2, mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, opt='muon'),
+    # round 4: the winning recipe at v1's size (12 x 768, ~99M) on all 356 h, checkpoint every 2,000 steps
+    'big':         dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon',
+                        n_layer=12, n_embd=768, n_head=12, data_files=100, steps=30000, lr=6e-4, min_lr=6e-5, warmup=1000, n_evals=15),
 }
 
 def get_cfg(name, **over):
@@ -571,7 +574,7 @@ def train(c, data_dir, out_dir, dev, log=print):
         if (step + 1) % 100 == 0:
             el = time.time() - t0
             log(f"[{c['name']}] step {step + 1}/{c['steps']} loss {np.mean(recent):.3f} gn {float(gn):.2f} | {el / 60:.1f} min | audio seen {seen / FRAME_RATE / 3600:.1f} h")
-        if (step + 1) % max(1, c['steps'] // 6) == 0 or step + 1 == c['steps']:
+        if (step + 1) % max(1, c['steps'] // c.get('n_evals', 6)) == 0 or step + 1 == c['steps']:
             e = evaluate(); e.update(step=step + 1, train=float(np.mean(recent)), minutes=(time.time() - t0) / 60,
                                      audio_h=seen / FRAME_RATE / 3600)
             hist.append(e)
