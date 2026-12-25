@@ -17,7 +17,7 @@ def pull(s, local):
         if f.startswith('train_') and f.endswith('.npz') and os.path.exists(f'{local}/{f}'): continue
         sh([C, 'download', '-s', s, f'{REMOTE}/{f}', f'{local}/{f}.new'], timeout=600, inp='')
         if os.path.exists(f'{local}/{f}.new'): os.replace(f'{local}/{f}.new', f'{local}/{f}')
-    sh(['rclone', 'copy', local, 'gdrive:yz50-demo-day/tokens/me_distill'], timeout=900)
+    # (no Drive copy from the Mac: its rclone has read-only Drive access)
 
 def push(s, local):
     if not os.path.isdir(local) or not os.listdir(local): return
