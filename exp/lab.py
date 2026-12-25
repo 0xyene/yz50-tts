@@ -732,6 +732,8 @@ if __name__ == '__main__':
         model, info = train(c, a.data, a.out, a.device, log)
         r = dict(cfg=c, **info)
         if not a.no_score:
+            import gc; gc.collect()
+            if a.device == 'cuda': torch.cuda.empty_cache()           # give the training memory back before Whisper loads (it allocates outside torch)
             if scorer is None: scorer = Scorer(a.device, a.n_sent)
             r['score'] = scorer.score(model, c, a.out)
             log(f"[{v}] score WER {r['score']['wer']:.1%} CER {r['score']['cer']:.1%} UTMOS {r['score']['utmos']:.2f} no-EOS {r['score']['no_eos']}")
