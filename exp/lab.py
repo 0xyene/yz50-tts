@@ -73,6 +73,10 @@ VARIANTS = {
     'modern_cfg_repeat2': dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1,
                                order=[0, 0, 1, 1, 2, 2, 3, 3]),
     'modern_cfg_3x': dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, steps=18000),
+    # round 3: everything that helped on its own, together
+    'best':        dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon'),
+    'best_3x':     dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon', steps=18000),
+    'best_frame':  dict(FRAME, depth_layers=2, mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, opt='muon'),
 }
 
 def get_cfg(name, **over):
