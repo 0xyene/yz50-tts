@@ -12,6 +12,15 @@ pip install -r requirements.txt
 streamlit run streamlit_app.py
 ```
 
+## v1 ve v3'ü yan yana dene (yerel)
+
+```bash
+python3 compare.py
+```
+
+Mac'te `Sesleri dene.command` dosyasına çift tıklamak da olur. `requirements.txt`'teki torch, transformers, numpy ve huggingface_hub yeter, Streamlit gerekmez.
+Model dosyaları `~/yz50-tts-runs/ckpt` içinde aranır (`CKPT_DIR` ile değişir), yoksa Hugging Face'ten iner.
+
 - Demo Day sayfası: https://0xyene.github.io/yz50/demo-day/page/
 - Eğitim kodu: https://github.com/0xyene/yz50/tree/main/demo-day
 - Lisans: MIT

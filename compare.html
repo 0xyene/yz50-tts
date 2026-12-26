@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>v1 ve v3 seslerini dene</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f7f5,#161917);--card:light-dark(#fff,#1f2421);--ink:light-dark(#1b211d,#e9ede9);
+--dim:light-dark(#5b665f,#9da8a1);--line:light-dark(#d9dfda,#343c37);--acc:light-dark(#17663f,#6fce9d);--on:light-dark(#fff,#10231a);--bad:light-dark(#a12b1c,#ff9d8c)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:36px 20px 60px}h1{font-size:28px;line-height:1.2;margin:0 0 6px}
+p{margin:0}.dim{color:var(--dim);font-size:14px}
+textarea{width:100%;min-height:104px;margin-top:6px;padding:12px;font:18px/1.45 inherit;font-family:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;resize:vertical}
+label{font-weight:600}.top{margin-top:24px}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:inherit;cursor:pointer}
+button.main{background:var(--acc);border-color:var(--acc);color:var(--on);font-weight:600}button:disabled{opacity:.5;cursor:default}
+.ex button{font-size:14px;padding:5px 10px;text-align:left}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+input{width:84px;font:inherit;padding:7px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px;margin-top:24px}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:18px;display:flex;flex-direction:column;gap:12px;min-width:0}
+h2{font-size:20px;margin:0}audio{width:100%;height:40px}section .dim{overflow-wrap:anywhere}.msg{min-height:42px;font-size:14px;color:var(--dim);overflow-wrap:anywhere}.msg.bad{color:var(--bad)}
+section button{align-self:flex-start}
+</style></head><body><main>
+<h1>v1 ve v3 seslerini dene</h1>
+<p class="dim">Aynı cümleyi iki modele de okut, sonra karşılaştır. Her şey bu bilgisayarda çalışır. Bu sesler yapaydır.</p>
+<div class="top"><label for="text">Cümle</label>
+<textarea id="text" maxlength="200">Merhaba, ben Alperen. Bu sesi sıfırdan eğittiğim bir model üretiyor.</textarea></div>
+<div class="row ex" id="ex" aria-label="Örnek cümleler"></div>
+<div class="row" style="margin-top:18px"><button class="main" id="both">İkisini de konuştur</button>
+<label for="seed" style="margin-left:8px">Seed</label><input id="seed" type="number" min="0" max="2147483647" value="0">
+<button id="next">Yeni okuma</button></div>
+<p class="dim" style="margin-top:8px">Seed aynı kalırsa ses de aynı kalır. “Yeni okuma” seed’i bir artırıp ikisini de yeniden konuşturur.</p>
+<div class="cards" id="cards"></div>
+</main><script>
+const $=s=>document.querySelector(s), INFO={v1:['v1','Canlı uygulamadaki model'],v3:['v3','Yeni model']};
+const EX=['Yapay zekâ öğrenmek için önce küçük bir model yazmak gerekir.','Bugün hava çok güzel, dışarı çıkalım mı?','Toplantıya 15 Mart günü 120 kişi katılacak.'];
+let busy=false, ready={v1:false,v3:false};
+for(const k in INFO){const s=document.createElement('section');s.id=k;
+  s.innerHTML=`<div><h2>${INFO[k][0]}</h2><p class="dim">${INFO[k][1]}</p></div><audio controls></audio><p class="msg" role="status">Model yükleniyor.</p><button>Yalnız ${k} konuşsun</button>`;
+  $('#cards').append(s);s.querySelector('button').onclick=()=>run([k]);}
+for(const t of EX){const b=document.createElement('button');b.textContent=t;b.onclick=()=>{$('#text').value=t};$('#ex').append(b)}
+const audios=[...document.querySelectorAll('audio')];
+audios.forEach(a=>a.onplay=()=>audios.forEach(o=>o!==a&&o.pause()));
+const msg=(k,t,bad)=>{const m=$(`#${k} .msg`);m.textContent=t;m.classList.toggle('bad',!!bad)};
+function sync(){$('#both').disabled=$('#next').disabled=busy||!(ready.v1&&ready.v3);for(const k in INFO)$(`#${k} button`).disabled=busy||!ready[k]}
+async function speak(k,text,seed){
+  const a=$(`#${k} audio`);a.pause();a.removeAttribute('src');a.load();msg(k,'Başlıyor.');
+  const r=await fetch('/api/speak',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:k,text,seed})});
+  if(!r.ok)throw Error('İstek kabul edilmedi. Seed değerini kontrol et.');
+  const rd=r.body.pipeThrough(new TextDecoderStream()).getReader();let buf='',done=false;
+  for(;;){const {value,done:end}=await rd.read();if(end)break;buf+=value;let i;
+    while((i=buf.indexOf('\n'))>=0){const d=JSON.parse(buf.slice(0,i));buf=buf.slice(i+1);
+      if(d.error)throw Error(d.error);
+      if(d.wait)msg(k,'Sırada bekliyor.');
+      if('seconds' in d)msg(k,`${d.seconds.toLocaleString('tr')} sn ses üretildi.`);
+      if(d.wav){done=true;a.src='data:audio/wav;base64,'+d.wav;
+        msg(k,`${d.audio_s.toLocaleString('tr')} sn ses, ${d.took_s.toLocaleString('tr')} sn’de üretildi. Okunan: “${d.read}”`+(d.cut?' Metin 200 karakterde kesildi.':'')+(d.hit_limit?' Ses 12 sn sınırına takıldı.':''))}}}
+  if(!done)throw Error('Üretim yarıda kaldı. Tekrar dene.');return a}
+async function run(keys){
+  if(busy)return;const text=$('#text').value,seed=Number($('#seed').value)||0;busy=true;sync();
+  audios.forEach(a=>a.pause());if(keys.length>1)msg(keys[1],'Sırada bekliyor.');let first=true;
+  for(const k of keys){try{const a=await speak(k,text,seed);if(first){first=false;a.play().catch(()=>{})}}
+    catch(e){msg(k,e instanceof TypeError?'Uygulamaya ulaşılamıyor. Yeniden başlat.':e.message,true)}}
+  busy=false;sync()}
+$('#both').onclick=()=>run(['v1','v3']);
+$('#next').onclick=()=>{$('#seed').value=(Number($('#seed').value)||0)+1;run(['v1','v3'])};
+async function poll(){let more=true;try{const s=await(await fetch('/api/status')).json();more=false;
+  for(const k in s){if(s[k].error)msg(k,s[k].error,true);else if(s[k].ready){if(!ready[k])msg(k,'Hazır.')}else more=true;ready[k]=s[k].ready;$(`#${k} .dim`).textContent=INFO[k][1]+' · '+s[k].file}}
+  catch{for(const k in INFO)msg(k,'Uygulamaya ulaşılamıyor. Yeniden başlat.',true)}
+  sync();if(more)setTimeout(poll,1000)}
+sync();poll();
+</script></body></html>
