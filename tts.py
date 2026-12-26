@@ -36,8 +36,15 @@ def clean(text):
 
 def load():
     local = os.environ.get('CKPT_PATH') or hf_hub_download(MODEL_REPO, CKPT_FILE)
-    ck = torch.load(local, map_location='cpu')
-    model = GPT(ck['cfg']); model.load_state_dict({k: v.float() for k, v in ck['model'].items()}); model.eval()
+    ck = torch.load(local, map_location='cpu', weights_only=False)
+    if 'mlp' in ck['cfg']:                                              # v3: exp/lab.py architecture (src/model_v3.py)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('model_v3', os.path.join(HERE, 'src', 'model_v3.py'))
+        v3 = importlib.util.module_from_spec(spec); spec.loader.exec_module(v3)
+        model = v3.FlatLM(dict(ck['cfg'], dropout=0.0)); model.v3, model.cfg_scale = True, ck.get('cfg_scale', 1.0)
+    else:
+        model = GPT(ck['cfg'])
+    model.load_state_dict({k: v.float() for k, v in ck['model'].items()}); model.eval()
     mimi = MimiModel.from_pretrained('kyutai/mimi').eval()
     return model, mimi
 
@@ -61,6 +68,12 @@ def lm_step(model, idx, cache, pos):
 def synth(model, mimi, text, seed=0, temp=TEMP, top_k=TOP_K, on_step=None):
     # örnekleme kuralı eğitimdekiyle aynı: codebook maskesi, EOS yalnız kare sınırında, top-k
     prompt = [BOS, ME] + encode_text(text) + [SEP]
+    if getattr(model, 'v3', False):                                     # v3 samples with classifier-free guidance
+        if on_step: on_step(0)
+        codes = model.generate([prompt], int(MAX_SECONDS * FRAME_RATE), temp, top_k, torch.Generator().manual_seed(seed),
+                               model.cfg_scale)[0]
+        if len(codes) < 2: return np.zeros(SR // 10, np.float32)
+        return mimi.decode(torch.tensor(codes.T[None].astype(np.int64))).audio_values[0, 0].float().numpy()
     c = model.c; hs = c['n_embd'] // c['n_head']; P = len(prompt)
     n_max = min(int(MAX_SECONDS * TOK_PER_S), c['block'] - P) // N_CB * N_CB
     cache = [tuple(torch.zeros(1, c['n_head'], c['block'], hs) for _ in range(2)) for _ in range(c['n_layer'])]
