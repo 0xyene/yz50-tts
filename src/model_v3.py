@@ -190,3 +190,52 @@ class FlatLM(nn.Module):
             res.append(((out[i, :m * K] - AUDIO_BASE).view(m, K) % CB_SIZE).cpu().numpy())
         return res
 
+# ---------------------------------------------------------------- fast CPU sampler for one sentence
+@torch.inference_mode()
+def generate_fast(m, prompt, max_frames, temp, top_k, gen, cfg_scale=1.0, on_step=None):
+    # Same sampling rule as FlatLM.generate. Differences: both guidance passes run as one batch (the short text-free prompt
+    # is left-padded, positions and mask per row), the KV cache is preallocated, and only the logits of the next codebook are computed.
+    K, P = m.K, len(prompt)
+    n_max = min(max_frames * K, m.c['block'] - P - 1) // K * K; tot = P + n_max
+    guide = cfg_scale != 1.0; B = 2 if guide else 1; pad = P - 3
+    blocks = [m.trunk.blocks[i] for i in m.trunk.order]; nh = blocks[0].attn.nh; d = m.c['n_embd']; hd = d // nh
+    ks = torch.zeros(len(blocks), B, nh, tot, hd); vs = torch.zeros_like(ks)
+    rows, ar, ok = [prompt], torch.arange(tot), torch.ones(B, tot, dtype=torch.bool)
+    pos = [ar]
+    if guide:
+        rows.append([PAD] * pad + [prompt[0], prompt[1], SEP]); pos.append((ar - pad).clamp(min=0)); ok[1, :pad] = False
+    pos = torch.stack(pos); cos, sin = m.rc[pos][:, None], m.rs[pos][:, None]
+    W = m.wte.weight
+    def step(idx, p):
+        T = idx.shape[1]; x = m.wte(idx); c, s = cos[:, :, p:p + T], sin[:, :, p:p + T]
+        mask = ok[:, None, None, :p + T]
+        if T > 1:                                                      # padded rows look at themselves, so softmax is never empty
+            mask = (mask & torch.ones(T, p + T, dtype=torch.bool).tril(p)) | torch.eye(T, p + T, dtype=torch.bool)
+        for l, b in enumerate(blocks):
+            q, k, v = b.attn.qkv(b.n1(x)).view(B, T, 3, nh, hd).permute(2, 0, 3, 1, 4)
+            ks[l, :, :, p:p + T] = apply_rope(b.attn.kn(k), c, s); vs[l, :, :, p:p + T] = v
+            y = F.scaled_dot_product_attention(apply_rope(b.attn.qn(q), c, s), ks[l, :, :, :p + T], vs[l, :, :, :p + T], attn_mask=mask)
+            x = x + b.attn.proj(y.transpose(1, 2).reshape(B, T, d)); x = x + b.mlp(b.n2(x))
+        return m.trunk.nf(x[:, -1])
+    h, out = step(torch.tensor(rows), 0), []
+    for n in range(n_max):
+        lo = AUDIO_BASE + n % K * CB_SIZE; eos = int(n % K == 0 and n >= K)
+        lg = F.linear(h, W[lo:lo + CB_SIZE])
+        if eos: lg = torch.cat([F.linear(h, W[EOS:EOS + 1]), lg], 1)
+        if guide: lg = lg[1:] + cfg_scale * (lg[:1] - lg[1:])
+        v, ix = torch.topk(lg / temp, top_k)
+        t = ix[0, torch.multinomial(F.softmax(v, -1), 1, generator=gen)[0, 0]].item() - eos
+        if t < 0: break
+        out.append(t)
+        if on_step and n % 40 == 0: on_step(n)
+        if n + 1 < n_max: h = step(torch.full((B, 1), lo + t), P + n)
+    k = len(out) // K
+    return torch.tensor(out[:k * K]).view(k, K).numpy()
+
+def to_int8(m):
+    # 8-bit weights for the transformer blocks (the embedding, also the output layer, stays fp32)
+    from torch.ao.quantization import quantize_dynamic, per_channel_dynamic_qconfig
+    have = torch.backends.quantized.supported_engines
+    torch.backends.quantized.engine = next(e for e in ('x86', 'fbgemm', 'qnnpack') if e in have)
+    m.trunk = quantize_dynamic(m.trunk, {nn.Linear: per_channel_dynamic_qconfig})
+    return m

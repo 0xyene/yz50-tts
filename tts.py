@@ -14,6 +14,7 @@ for f in ('common.py', 'model.py', 'numbers.py'):
 MODEL_REPO = os.environ.get('MODEL_REPO', 'oxyene/yz50-tts')
 CKPT_FILE = os.environ.get('CKPT_FILE', 'finetune_c_step01500.pt')
 V3_FILE = os.environ.get('V3_FILE', 'tts_v3_voice_distill_step00900_a0.6_cfg1.5.pt')   # yeni v3 çıkınca yalnız burası değişir
+V3_FAST = os.environ.get('V3_FAST', '0') == '1'                     # v3 için hızlı CPU örnekleyici, varsayılan kapalı
 MAX_CHARS, MAX_SECONDS, TEMP, TOP_K = 200, 12, 0.8, 80
 def _cpus():
     # konteyner kotası: os.cpu_count() sunucunun tüm çekirdeklerini sayar, fazla thread yavaşlatır
@@ -45,7 +46,11 @@ def load_lm(ckpt_file=CKPT_FILE, path=None):
     else:
         model = GPT(ck['cfg'])
     model.load_state_dict(ck['model'])                                  # fp16 ağırlıklar fp32 modele yerinde kopyalanır
-    return model.eval()
+    model.eval()
+    if getattr(model, 'v3', False):
+        model.fast = None
+        if V3_FAST: v3.to_int8(model); model.fast = v3.generate_fast    # 8 bit + iki geçiş tek seferde
+    return model
 
 def load_mimi():
     return MimiModel.from_pretrained('kyutai/mimi').eval()
@@ -74,15 +79,19 @@ def synth(model, mimi, text, seed=0, temp=TEMP, top_k=TOP_K, on_step=None):
     # örnekleme kuralı eğitimdekiyle aynı: codebook maskesi, EOS yalnız kare sınırında, top-k
     prompt = [BOS, ME] + encode_text(text) + [SEP]
     if getattr(model, 'v3', False):                                     # v3 samples with classifier-free guidance
-        calls, per_tok = [0], 2 if model.cfg_scale != 1.0 else 1        # yönlendirmede her token için iki geçiş
-        def tick(*_):
-            n = calls[0] // per_tok; calls[0] += 1
-            if on_step and calls[0] % per_tok == 0 and n % 40 == 0: on_step(n)
-        hook = model.head.register_forward_hook(tick)
-        try:
-            codes = model.generate([prompt], int(MAX_SECONDS * FRAME_RATE), temp, top_k, torch.Generator().manual_seed(seed),
-                                   model.cfg_scale)[0]
-        finally: hook.remove()
+        if model.fast:
+            codes = model.fast(model, prompt, int(MAX_SECONDS * FRAME_RATE), temp, top_k, torch.Generator().manual_seed(seed),
+                               model.cfg_scale, on_step)
+        else:
+            calls, per_tok = [0], 2 if model.cfg_scale != 1.0 else 1        # yönlendirmede her token için iki geçiş
+            def tick(*_):
+                n = calls[0] // per_tok; calls[0] += 1
+                if on_step and calls[0] % per_tok == 0 and n % 40 == 0: on_step(n)
+            hook = model.head.register_forward_hook(tick)
+            try:
+                codes = model.generate([prompt], int(MAX_SECONDS * FRAME_RATE), temp, top_k, torch.Generator().manual_seed(seed),
+                                       model.cfg_scale)[0]
+            finally: hook.remove()
         if len(codes) < 2: return np.zeros(SR // 10, np.float32)
         return mimi.decode(torch.tensor(codes.T[None].astype(np.int64))).audio_values[0, 0].float().numpy()
     c = model.c; hs = c['n_embd'] // c['n_head']; P = len(prompt)
