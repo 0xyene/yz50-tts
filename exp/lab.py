@@ -746,6 +746,7 @@ class Scorer:
         os.makedirs(f'{out_dir}/wav', exist_ok=True)
         nm = c['name'] + suffix
         for i in range(3): save_wav(f"{out_dir}/wav/{nm}_{i}.wav", wavs[i])
+        amp = torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=s.dev == 'cuda' and torch.cuda.get_device_capability()[0] >= 8)
         with amp:
             demo = model.generate([[BOS, tag] + encode_text('Merhaba, bu ses sıfırdan eğitilmiş küçük bir modelden geliyor.') + [SEP]],
                                   int(15 * FRAME_RATE), temp, top_k, gen, cfg_scale)[0]
