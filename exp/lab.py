@@ -77,6 +77,9 @@ VARIANTS = {
     'best':        dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon'),
     'best_3x':     dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon', steps=18000),
     'best_frame':  dict(FRAME, depth_layers=2, mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, opt='muon'),
+    # real vs synthetic pretraining data: the 'best' recipe, data folder chosen by exp/run_real_vs_synth.sh
+    'best_real':   dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon', data_files=10 ** 6),
+    'best_mix':    dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon', data_files=10 ** 6),
     # round 4: the winning recipe at v1's size (12 x 768, ~99M) on all 356 h, checkpoint every 2,000 steps
     'big':         dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon',
                         n_layer=12, n_embd=768, n_head=12, data_files=100, steps=30000, lr=6e-4, min_lr=6e-5, warmup=1000, n_evals=15),
