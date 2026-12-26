@@ -13,12 +13,13 @@ def make_data(me_read, distill, root, alania=None, n_alania=3, repeat=20):
     # one folder lab.train can read, the v1/v2 recipe: 3 Alania files (~11 h, keeps the model speaking clearly) + the 15 min
     # of real readings x20 + the cloned clips, and the real readings' val set. Without the Alania files the model
     # memorises the readings within 200 steps.
-    me_read, distill = os.path.abspath(me_read), distill and os.path.abspath(distill)
+    me_read = os.path.abspath(me_read)
+    distill = [os.path.abspath(d) for d in distill.split(',')] if distill else []      # several clone folders: a,b
     os.makedirs(root, exist_ok=True)
     for f in glob.glob(f'{root}/*.npz'): os.remove(f)
     for i in range(repeat): os.symlink(f'{me_read}/train_read.npz', f'{root}/train_r{i:02d}.npz')
-    for p in sorted(glob.glob(f'{distill}/train_*.npz')) if distill else []:
-        os.symlink(p, f'{root}/train_d{os.path.basename(p)[6:]}')
+    for j, d in enumerate(distill):
+        for p in sorted(glob.glob(f'{d}/train_*.npz')): os.symlink(p, f'{root}/train_d{j}_{os.path.basename(p)[6:]}')
     for p in sorted(glob.glob(f'{os.path.abspath(alania)}/train_*.npz'))[:n_alania] if alania else []:
         os.symlink(p, f'{root}/train_a{os.path.basename(p)[6:]}')
     os.symlink(f'{me_read}/val.npz', f'{root}/val.npz')
@@ -73,6 +74,10 @@ if __name__ == '__main__':
     ap.add_argument('--pre', required=True); ap.add_argument('--me_read', required=True); ap.add_argument('--distill', required=True)
     ap.add_argument('--out', required=True); ap.add_argument('--steps', type=int, default=1500)
     ap.add_argument('--alania', default='/content/data/alania', help='pretraining tokens mixed into the fine-tune')
+    ap.add_argument('--steps_to_try', type=int, nargs='+', default=[300, 900, 1500])
+    ap.add_argument('--alphas', type=float, nargs='+', default=[0.7, 0.85, 1.0])
+    ap.add_argument('--cfgs', type=float, nargs='+', default=[1.0, 2.0])
+    ap.add_argument('--no_clean', action='store_true', help='skip the fine-tune without clones')
     ap.add_argument('--device', default='cuda')
     a = ap.parse_args(); dev = a.device; os.makedirs(a.out, exist_ok=True)
     path = f'{a.out}/voice.json'
@@ -81,7 +86,7 @@ if __name__ == '__main__':
         res[k] = v; json.dump(res, open(path + '.part', 'w'), indent=1); os.replace(path + '.part', path)
     pre_ck = torch.load(a.pre, map_location='cpu', weights_only=False); base_cfg = pre_ck['cfg']
     # 1. the two fine-tunes (same settings; only the data differs)
-    for run, distill in (('voice_clean', None), ('voice_distill', a.distill)):
+    for run, distill in ([] if a.no_clean else [('voice_clean', None)]) + [('voice_distill', a.distill)]:
         if os.path.exists(f'{a.out}/{run}.pt'): continue
         # docmask: the readings repeat 20x, and packed rows would otherwise put a clip next to its own copy, which the
         # model then just copies (training loss 0.01 by step 200 in the first attempt)
@@ -101,10 +106,11 @@ if __name__ == '__main__':
         if name == 'pretrain': m.load_state_dict({k: v.float() for k, v in pre.items()}); return m
         ft = torch.load(f'{a.out}/{name}.pt', map_location='cpu', weights_only=False)['model']
         m.load_state_dict(blend(pre, ft, alpha)); return m
-    cands = [('pretrain', 1.0, g) for g in (1.0, 2.0)]
-    for name in ('voice_distill_step00300', 'voice_distill_step00900', 'voice_distill_step01500'):
-        cands += [(name, al, g) for al in (0.7, 0.85, 1.0) for g in (1.0, 2.0)]
-    cands += [(name, 1.0, g) for name in ('voice_clean_step00300', 'voice_clean_step01500') for g in (1.0, 2.0)]
+    cands = [('pretrain', 1.0, g) for g in a.cfgs]
+    for st in a.steps_to_try:
+        cands += [(f'voice_distill_step{st:05d}', al, g) for al in a.alphas for g in a.cfgs]
+    if not a.no_clean:
+        cands += [(name, 1.0, g) for name in ('voice_clean_step00300', 'voice_clean_step01500') for g in a.cfgs]
     for name, al, g in cands:
         key = f'{name}|a{al}|cfg{g}'
         if key in res: continue
