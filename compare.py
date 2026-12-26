@@ -8,14 +8,13 @@ PORT = int(os.environ.get('PORT', 8650))
 URL = f'http://127.0.0.1:{PORT}'
 CKPT_DIR = os.path.expanduser(os.environ.get('CKPT_DIR', '~/yz50-tts-runs/ckpt'))
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODELS = {'v1': os.environ.get('V1_FILE', 'finetune_c_step01500.pt'),
-          'v3': os.environ.get('V3_FILE', 'tts_v3_voice_distill_step00900_a0.6_cfg1.5.pt')}
+MODELS = {'v1': 'CKPT_FILE', 'v3': 'V3_FILE'}                          # dosya adları tts.py'de
 
 def already_running():
     try: return urllib.request.urlopen(URL + '/api/status', timeout=2).headers.get('X-App') == 'yz50-compare'
     except OSError: return False
 
-state = {k: SimpleNamespace(model=None, error=None, steps=0) for k in MODELS}
+state = {k: SimpleNamespace(model=None, error=None, steps=0, file='') for k in MODELS}
 mimi, tts = None, None
 lock = threading.Lock()                                                # tek işlemci: aynı anda tek üretim
 
@@ -27,13 +26,12 @@ def load_all():
         for s in state.values(): s.error = f'tts.py açılamadı: {e}'
         return
     tts = t
-    for k, fname in MODELS.items():
-        s = state[k]
+    for k, name in MODELS.items():
+        s = state[k]; fname = s.file = getattr(tts, name)
         try:
             path = os.path.join(CKPT_DIR, fname)                       # bilgisayarda yoksa Hugging Face'ten iner
-            os.environ['CKPT_PATH'] = path if os.path.exists(path) else tts.hf_hub_download(tts.MODEL_REPO, fname)
-            model, m = tts.load()
-            mimi = mimi or m
+            model = tts.load_lm(fname, path if os.path.exists(path) else None)
+            mimi = mimi or tts.load_mimi()
             head = model.head if getattr(model, 'v3', False) else model.lm_head
             def count(*_, s=s): s.steps += 1                           # ilerleme: her adımda çıkış katmanı çalışır
             head.register_forward_hook(count)
@@ -79,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(open(os.path.join(HERE, 'compare.html'), 'rb').read())
         elif self.path == '/api/status':
             self.head(200, 'application/json')
-            self.wfile.write(json.dumps({k: {'ready': s.model is not None, 'error': s.error, 'file': MODELS[k]}
+            self.wfile.write(json.dumps({k: {'ready': s.model is not None, 'error': s.error, 'file': s.file}
                                          for k, s in state.items()}).encode())
         else: self.head(404, 'text/plain')
     def do_POST(self):

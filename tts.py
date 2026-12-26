@@ -13,6 +13,7 @@ for f in ('common.py', 'model.py', 'numbers.py'):
 
 MODEL_REPO = os.environ.get('MODEL_REPO', 'oxyene/yz50-tts')
 CKPT_FILE = os.environ.get('CKPT_FILE', 'finetune_c_step01500.pt')
+V3_FILE = os.environ.get('V3_FILE', 'tts_v3_voice_distill_step00900_a0.6_cfg1.5.pt')   # yeni v3 çıkınca yalnız burası değişir
 MAX_CHARS, MAX_SECONDS, TEMP, TOP_K = 200, 12, 0.8, 80
 def _cpus():
     # konteyner kotası: os.cpu_count() sunucunun tüm çekirdeklerini sayar, fazla thread yavaşlatır
@@ -34,9 +35,8 @@ def spell_numbers(t):                                                  # model r
 def clean(text):
     return ' '.join(spell_numbers(str(text or '')).split())[:MAX_CHARS]
 
-def load():
-    local = os.environ.get('CKPT_PATH') or hf_hub_download(MODEL_REPO, CKPT_FILE)
-    ck = torch.load(local, map_location='cpu', weights_only=False)
+def load_lm(ckpt_file=CKPT_FILE, path=None):
+    ck = torch.load(path or hf_hub_download(MODEL_REPO, ckpt_file), map_location='cpu', weights_only=False, mmap=True)
     if 'mlp' in ck['cfg']:                                              # v3: exp/lab.py architecture (src/model_v3.py)
         import importlib.util
         spec = importlib.util.spec_from_file_location('model_v3', os.path.join(HERE, 'src', 'model_v3.py'))
@@ -44,9 +44,14 @@ def load():
         model = v3.FlatLM(dict(ck['cfg'], dropout=0.0)); model.v3, model.cfg_scale = True, ck.get('cfg_scale', 1.0)
     else:
         model = GPT(ck['cfg'])
-    model.load_state_dict({k: v.float() for k, v in ck['model'].items()}); model.eval()
-    mimi = MimiModel.from_pretrained('kyutai/mimi').eval()
-    return model, mimi
+    model.load_state_dict(ck['model'])                                  # fp16 ağırlıklar fp32 modele yerinde kopyalanır
+    return model.eval()
+
+def load_mimi():
+    return MimiModel.from_pretrained('kyutai/mimi').eval()
+
+def load():
+    return load_lm(path=os.environ.get('CKPT_PATH')), load_mimi()
 
 @torch.no_grad()
 def lm_step(model, idx, cache, pos):
@@ -69,9 +74,15 @@ def synth(model, mimi, text, seed=0, temp=TEMP, top_k=TOP_K, on_step=None):
     # örnekleme kuralı eğitimdekiyle aynı: codebook maskesi, EOS yalnız kare sınırında, top-k
     prompt = [BOS, ME] + encode_text(text) + [SEP]
     if getattr(model, 'v3', False):                                     # v3 samples with classifier-free guidance
-        if on_step: on_step(0)
-        codes = model.generate([prompt], int(MAX_SECONDS * FRAME_RATE), temp, top_k, torch.Generator().manual_seed(seed),
-                               model.cfg_scale)[0]
+        calls, per_tok = [0], 2 if model.cfg_scale != 1.0 else 1        # yönlendirmede her token için iki geçiş
+        def tick(*_):
+            n = calls[0] // per_tok; calls[0] += 1
+            if on_step and calls[0] % per_tok == 0 and n % 40 == 0: on_step(n)
+        hook = model.head.register_forward_hook(tick)
+        try:
+            codes = model.generate([prompt], int(MAX_SECONDS * FRAME_RATE), temp, top_k, torch.Generator().manual_seed(seed),
+                                   model.cfg_scale)[0]
+        finally: hook.remove()
         if len(codes) < 2: return np.zeros(SR // 10, np.float32)
         return mimi.decode(torch.tensor(codes.T[None].astype(np.int64))).audio_values[0, 0].float().numpy()
     c = model.c; hs = c['n_embd'] // c['n_head']; P = len(prompt)
