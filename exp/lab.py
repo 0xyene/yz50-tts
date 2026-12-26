@@ -113,12 +113,12 @@ class Attn(nn.Module):
             if torch.is_tensor(pos0): cos, sin = rope[0][pos0].unsqueeze(1).to(q.dtype), rope[1][pos0].unsqueeze(1).to(q.dtype)
             else: cos, sin = rope[0][pos0:pos0 + T].to(q.dtype), rope[1][pos0:pos0 + T].to(q.dtype)
             q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        if mask is not None:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-            return s.proj(y.transpose(1, 2).reshape(B, T, C))
         if cache is not None:
             if 'k' in cache: k, v = torch.cat([cache['k'], k], 2), torch.cat([cache['v'], v], 2)
             cache['k'], cache['v'] = k, v
+        if mask is not None:                       # mask: (B, 1, T, keys) bool, True = may attend
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            return s.proj(y.transpose(1, 2).reshape(B, T, C))
         y = F.scaled_dot_product_attention(q, k, v, is_causal=T > 1, dropout_p=s.drop if s.training else 0.0)
         return s.proj(y.transpose(1, 2).reshape(B, T, C))
 
@@ -233,6 +233,50 @@ class FlatLM(nn.Module):
         per_cb = torch.zeros(K, device=x.device).index_add_(0, cv, nll.detach())
         cnt = torch.zeros(K, device=x.device).index_add_(0, cv, torch.ones_like(nll))
         return (nll * w).sum() / w.sum(), per_cb, cnt
+
+    @torch.no_grad()
+    def generate_padded(s, prompts, max_frames, temp, top_k, gen, cfg_scale=1.0):
+        # Prompts of any length in one batch: left-padded, each row with its own positions and a mask over its padding,
+        # so a row sees exactly what it would see alone. Same sampling rule as generate(). Returns (n_frames, K) arrays.
+        K, B, dev = s.K, len(prompts), s.head.weight.device
+        L = max(len(p) for p in prompts)
+        pad = torch.tensor([L - len(p) for p in prompts], device=dev)
+        x = torch.tensor([[PAD] * (L - len(p)) + list(p) for p in prompts], device=dev)
+        ar = torch.arange(L, device=dev)
+        pos = (ar[None] - pad[:, None]).clamp(min=0)
+        keyok = ar[None] >= pad[:, None]                                            # (B, L)
+        mask = (torch.ones(L, L, dtype=torch.bool, device=dev).tril()[None] & keyok[:, None, :]) | torch.eye(L, dtype=torch.bool, device=dev)[None]
+        n_max = min(max_frames * K, s.c['block'] - L - 1) // K * K
+        caches = s.trunk.new_caches()
+        guide = cfg_scale != 1.0
+        clog = s.head(s.hidden(x, caches, pos, mask[:, None])[:, -1]).float()
+        if guide:                                                                  # unconditional prompts are all [BOS, tag, SEP]
+            ucaches = s.trunk.new_caches()
+            ux = torch.tensor([[p[0], p[1], SEP] for p in prompts], device=dev)
+            ulog = s.head(s.hidden(ux, ucaches, 0)[:, -1]).float()
+        mix = lambda c_, u_: u_ + cfg_scale * (c_ - u_) if guide else c_
+        logits = mix(clog, ulog if guide else None)
+        out = torch.zeros(B, n_max, dtype=torch.long, device=dev)
+        done = torch.full((B,), n_max, dtype=torch.long, device=dev)
+        for n in range(n_max):
+            k = n % K; lo = AUDIO_BASE + k * CB_SIZE
+            m = torch.full_like(logits, float('-inf')); m[:, lo:lo + CB_SIZE] = 0
+            if k == 0 and n >= K: m[:, EOS] = 0
+            v, ix = torch.topk((logits + m) / temp, top_k)
+            tok = ix.gather(1, torch.multinomial(F.softmax(v, -1), 1, generator=gen))
+            done[(tok[:, 0] == EOS) & (done == n_max)] = n
+            out[:, n] = tok[:, 0]
+            if bool((done < n_max).all()): break
+            keyok = torch.cat([keyok, torch.ones(B, 1, dtype=torch.bool, device=dev)], 1)
+            p_new = (L + n - pad)[:, None]
+            clog = s.head(s.hidden(tok, caches, p_new, keyok[:, None, None, :])[:, -1]).float()
+            if guide: ulog = s.head(s.hidden(tok, ucaches, 3 + n)[:, -1]).float()
+            logits = mix(clog, ulog if guide else None)
+        res = []
+        for i in range(B):
+            mm = int(done[i]) // K
+            res.append(((out[i, :mm * K] - AUDIO_BASE).view(mm, K) % CB_SIZE).cpu().numpy())
+        return res
 
     @torch.no_grad()
     def generate(s, prompts, max_frames, temp, top_k, gen, cfg_scale=1.0):
@@ -628,6 +672,24 @@ def preload_cuda_libs():
             try: ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
             except OSError: pass
 
+def generate_all(model, items, tag, temp, top_k, gen, cfg_scale, dev, batch=48):
+    # every sentence in a few padded batches (flat models), or one batch per text length (frame models, equal lengths only)
+    prompts = [[BOS, tag] + encode_text(it['text']) + [SEP] for it in items]
+    codes = [None] * len(items)
+    amp = torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=dev == 'cuda' and torch.cuda.get_device_capability()[0] >= 8)
+    with amp:
+        if hasattr(model, 'generate_padded'):
+            order = sorted(range(len(items)), key=lambda i: len(prompts[i]))
+            for j in range(0, len(order), batch):
+                ids = order[j:j + batch]
+                for i, cd in zip(ids, model.generate_padded([prompts[i] for i in ids], int(15 * FRAME_RATE), temp, top_k, gen, cfg_scale)): codes[i] = cd
+        else:
+            groups = {}
+            for i, pr in enumerate(prompts): groups.setdefault(len(pr), []).append(i)
+            for ids in groups.values():
+                for i, cd in zip(ids, model.generate([prompts[i] for i in ids], int(15 * FRAME_RATE), temp, top_k, gen, cfg_scale)): codes[i] = cd
+    return codes
+
 class Scorer:
     def __init__(s, dev, n_sent=50, whisper='large-v3'):
         import re
@@ -670,14 +732,8 @@ class Scorer:
         from jiwer import wer, cer
         model.eval()
         gen = torch.Generator(device=s.dev).manual_seed(seed)
-        groups = {}
-        for i, it in enumerate(s.items): groups.setdefault(len(encode_text(it['text'])), []).append(i)
-        codes = [None] * len(s.items); t0 = time.time()
-        amp = torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=s.dev == 'cuda' and torch.cuda.get_device_capability()[0] >= 8)
-        with amp:
-            for ids in groups.values():
-                prompts = [[BOS, tag] + encode_text(s.items[i]['text']) + [SEP] for i in ids]
-                for i, cd in zip(ids, model.generate(prompts, int(15 * FRAME_RATE), temp, top_k, gen, cfg_scale)): codes[i] = cd
+        t0 = time.time()
+        codes = generate_all(model, s.items, tag, temp, top_k, gen, cfg_scale, s.dev)
         gen_s = time.time() - t0
         wavs = [s.decode(cd) for cd in codes]
         audio_s = sum(len(cd) for cd in codes) / FRAME_RATE

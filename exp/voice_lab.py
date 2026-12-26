@@ -55,14 +55,7 @@ class Judge(lab.Scorer):
     def measure(s, model, sel, cfg_scale=1.0, tag=lab.ME, seed=0):
         from jiwer import wer, cer
         model.eval(); gen = torch.Generator(device=s.dev).manual_seed(seed)
-        groups = {}
-        for i, it in enumerate(sel): groups.setdefault(len(lab.encode_text(it['text'])), []).append(i)
-        codes = [None] * len(sel)
-        amp = torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=s.dev == 'cuda')
-        with amp:
-            for ids in groups.values():
-                prompts = [[lab.BOS, tag] + lab.encode_text(sel[i]['text']) + [lab.SEP] for i in ids]
-                for i, cd in zip(ids, model.generate(prompts, int(15 * lab.FRAME_RATE), 0.8, 80, gen, cfg_scale)): codes[i] = cd
+        codes = lab.generate_all(model, sel, tag, 0.8, 80, gen, cfg_scale, s.dev)
         wavs = [s.decode(cd) for cd in codes]
         refs = [lab.normalize_tr(it['text']) for it in sel]; hyps = [lab.normalize_tr(s.transcribe(a)) or '-' for a in wavs]
         cps = sum(len(it['text']) for it in sel) / max(1e-6, sum(len(a) for a in wavs) / lab.SR)
