@@ -9,14 +9,18 @@ import numpy as np, torch, torch.nn.functional as F
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lab
 
-def make_data(me_read, distill, root, repeat=20):
-    # one folder lab.train can read: the 15 min of real readings x20 (as v2_1 does) + the cloned clips + the real val set
+def make_data(me_read, distill, root, alania=None, n_alania=3, repeat=20):
+    # one folder lab.train can read, the v1/v2 recipe: 3 Alania files (~11 h, keeps the model speaking clearly) + the 15 min
+    # of real readings x20 + the cloned clips, and the real readings' val set. Without the Alania files the model
+    # memorises the readings within 200 steps.
     me_read, distill = os.path.abspath(me_read), distill and os.path.abspath(distill)
     os.makedirs(root, exist_ok=True)
     for f in glob.glob(f'{root}/*.npz'): os.remove(f)
     for i in range(repeat): os.symlink(f'{me_read}/train_read.npz', f'{root}/train_r{i:02d}.npz')
     for p in sorted(glob.glob(f'{distill}/train_*.npz')) if distill else []:
         os.symlink(p, f'{root}/train_d{os.path.basename(p)[6:]}')
+    for p in sorted(glob.glob(f'{os.path.abspath(alania)}/train_*.npz'))[:n_alania] if alania else []:
+        os.symlink(p, f'{root}/train_a{os.path.basename(p)[6:]}')
     os.symlink(f'{me_read}/val.npz', f'{root}/val.npz')
     return root
 
@@ -68,6 +72,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--pre', required=True); ap.add_argument('--me_read', required=True); ap.add_argument('--distill', required=True)
     ap.add_argument('--out', required=True); ap.add_argument('--steps', type=int, default=1500)
+    ap.add_argument('--alania', default='/content/data/alania', help='pretraining tokens mixed into the fine-tune')
     ap.add_argument('--device', default='cuda')
     a = ap.parse_args(); dev = a.device; os.makedirs(a.out, exist_ok=True)
     path = f'{a.out}/voice.json'
@@ -80,10 +85,10 @@ if __name__ == '__main__':
         if os.path.exists(f'{a.out}/{run}.pt'): continue
         # docmask: the readings repeat 20x, and packed rows would otherwise put a clip next to its own copy, which the
         # model then just copies (training loss 0.01 by step 200 in the first attempt)
-        c = dict(base_cfg, name=run, init=a.pre, steps=a.steps, lr=1e-4, min_lr=1e-5, warmup=50, muon_lr=0.004,
+        c = dict(base_cfg, name=run, init=a.pre, steps=a.steps, lr=5e-5, min_lr=5e-6, warmup=100, muon_lr=0.0017,
                  n_evals=15, save_every=100, data_files=10 ** 6, docmask=True)
-        root = make_data(a.me_read, distill, f'/content/data/{run}')
-        model, info = lab.train(c, root, a.out, dev, print)
+        root = make_data(a.me_read, distill, f'/content/data/{run}', alania=a.alania)
+        model, info = lab.train(c, root, a.out, dev, lambda m: print(m, flush=True))
         keep(f'{run}|train', dict(hist=info['hist'], train_hours=info['train_hours']))
         del model; torch.cuda.empty_cache()
     # 2. candidates on the 99 picking sentences
