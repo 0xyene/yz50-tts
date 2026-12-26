@@ -543,7 +543,7 @@ def train(c, data_dir, out_dir, dev, log=print):
     def evaluate(nb=20):
         model.eval(); per, cnt = torch.zeros(c['n_cb'], device=dev), torch.zeros(c['n_cb'], device=dev)
         B = c['batch']
-        for i in range(min(nb, len(va.rows) // B)):
+        for i in range(max(1, min(nb, math.ceil(len(va.rows) / B)))):        # a small val set (3 rows) still gets one batch
             with ac(): _, pc, cc = model.loss(*va.batch(dev, i * B), restricted=True)
             per += pc; cnt += cc
         model.train()

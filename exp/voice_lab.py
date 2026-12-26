@@ -78,8 +78,10 @@ if __name__ == '__main__':
     # 1. the two fine-tunes (same settings; only the data differs)
     for run, distill in (('voice_clean', None), ('voice_distill', a.distill)):
         if os.path.exists(f'{a.out}/{run}.pt'): continue
+        # docmask: the readings repeat 20x, and packed rows would otherwise put a clip next to its own copy, which the
+        # model then just copies (training loss 0.01 by step 200 in the first attempt)
         c = dict(base_cfg, name=run, init=a.pre, steps=a.steps, lr=1e-4, min_lr=1e-5, warmup=50, muon_lr=0.004,
-                 n_evals=15, save_every=100, data_files=10 ** 6)
+                 n_evals=15, save_every=100, data_files=10 ** 6, docmask=True)
         root = make_data(a.me_read, distill, f'/content/data/{run}')
         model, info = lab.train(c, root, a.out, dev, print)
         keep(f'{run}|train', dict(hist=info['hist'], train_hours=info['train_hours']))
