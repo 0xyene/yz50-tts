@@ -94,6 +94,33 @@ class Judges:
         return float(self.utmos(torch.tensor(resample_poly(w, 2, 3).astype(np.float32))[None], 16000))
 
 
+KEYS = ['cer', 'wer', 'sim_pair', 'sim_centroid', 'logmel_l1', 'f0_rmse_st', 'pitch_sd_st', 'pitch_move_st',
+        'pitch_range_st', 'utmos']
+
+
+def summarize(rows):
+    """Per-condition means (+ corpus CER/WER, and the median F0 error: a single pitch-tracker octave slip can
+    dominate the mean)."""
+    from jiwer import wer, cer
+    summary = {}
+    for name in dict.fromkeys(r['cond'] for r in rows):
+        rs = [r for r in rows if r['cond'] == name]
+        s = {k: float(np.nanmean([np.nan if r[k] is None else r[k] for r in rs])) for k in KEYS}
+        s['f0_rmse_st_median'] = float(np.nanmedian([r['f0_rmse_st'] for r in rs]))
+        refs, hyps = [r['ref'] for r in rs], [r['hyp'] for r in rs]
+        s['cer_corpus'], s['wer_corpus'] = float(cer(refs, hyps)), float(wer(refs, hyps))
+        summary[name] = s
+    return summary
+
+
+def print_table(summary):
+    keys = ['cer_corpus', 'wer_corpus', 'sim_pair', 'sim_centroid', 'logmel_l1', 'f0_rmse_st_median', 'pitch_sd_st',
+            'pitch_move_st', 'utmos']
+    print(f"\n{'condition':11s} " + ' '.join(f'{k[:13]:>13s}' for k in keys))
+    for name, s in summary.items():
+        print(f'{name:11s} ' + ' '.join(f'{s[k]:13.3f}' for k in keys))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--raw', default=os.path.expanduser('~/yz50-tts-runs/nat/me_raw'))
@@ -102,7 +129,14 @@ def main():
     ap.add_argument('--vocoder', default='auto', help='auto | vocos | vocos_lite')
     ap.add_argument('--whisper', default='large-v3-turbo')
     ap.add_argument('--n_ref', type=int, default=24, help='other readings for the voice centroid')
+    ap.add_argument('--summarize_only', action='store_true', help='rebuild the summary of an existing --out from its rows')
     a = ap.parse_args()
+    if a.summarize_only:
+        report = json.load(open(a.out))
+        report['summary'] = summarize(report['rows'])
+        json.dump(report, open(a.out, 'w'), ensure_ascii=False, indent=1)
+        print_table(report['summary'])
+        return
     torch.set_num_threads(os.cpu_count())
     os.makedirs(a.wav_out, exist_ok=True)
     t_start = time.time()
@@ -157,15 +191,7 @@ def main():
                              pitch_range_st=p.get('pitch_range_st'), utmos=judges.mos(y)))
         print(f'clip {i + 1}/8 done ({time.time() - t_start:.0f}s)', flush=True)
 
-    keys = ['cer', 'wer', 'sim_pair', 'sim_centroid', 'logmel_l1', 'f0_rmse_st', 'pitch_sd_st', 'pitch_move_st',
-            'pitch_range_st', 'utmos']
-    summary = {}
-    for name in conds:
-        rs = [r for r in rows if r['cond'] == name]
-        s = {k: float(np.nanmean([r[k] for r in rs])) for k in keys}
-        refs, hyps = [r['ref'] for r in rs], [r['hyp'] for r in rs]
-        s['cer_corpus'], s['wer_corpus'] = float(cer(refs, hyps)), float(wer(refs, hyps))
-        summary[name] = s
+    summary = summarize(rows)
 
     specs = {f'mimi{k}': dict(rate_hz=MIMI_FPS, values_per_frame=k, kind='discrete (2048 codes)',
                               bits_per_s=MIMI_FPS * k * MIMI_BITS, tokens_per_s=MIMI_FPS * k) for k in (8, 16, 32)}
@@ -179,9 +205,7 @@ def main():
         specs=specs, summary=summary, rows=rows)
     json.dump(report, open(a.out, 'w'), ensure_ascii=False, indent=1)
 
-    print(f"\n{'condition':11s} " + ' '.join(f'{k:>13s}' for k in keys))
-    for name, s in summary.items():
-        print(f'{name:11s} ' + ' '.join(f'{s[k]:13.3f}' for k in keys))
+    print_table(summary)
     print('saved', a.out)
 
 
