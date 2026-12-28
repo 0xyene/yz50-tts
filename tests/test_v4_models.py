@@ -231,16 +231,18 @@ class TestSampling(unittest.TestCase):
         out = m.generate(b['text'], b['text_mask'], b['speaker'], max_patches=5, n_steps=2, min_patches=2, generator=self.g)
         self.assertEqual([o.shape[0] for o in out], [2 * P, 2 * P])
 
-    def test_mmdit_generate_cfg_prompt(self):
+    def test_dit_generate_cfg_prompt(self):
         b = self.b
-        m = V.build_model('mmdit_flow', 'small').eval()
-        prompt = torch.randn(1, 30, V.N_MELS)
-        out = m.generate(b['text'], b['text_mask'], b['speaker'], prompt_mel=prompt, total_frames=torch.tensor([80, 60]),
-                         n_steps=4, cfg_scale=2.0, generator=self.g)
-        self.assertEqual([tuple(o.shape) for o in out], [(50, V.N_MELS), (30, V.N_MELS)])
-        self.assertTrue(all(torch.isfinite(o).all() for o in out))
-        out = m.generate(b['text'], b['text_mask'], b['speaker'], n_steps=2, cfg_scale=2.0, generator=self.g)
-        self.assertTrue(all(o.shape[0] >= 8 for o in out))           # duration predictor path
+        for kind in ('mmdit_flow', 'f5_flow'):
+            m = V.build_model(kind, 'small').eval()
+            prompt = torch.randn(1, 30, V.N_MELS)
+            for cfg_scale in (1.0, 2.0):
+                out = m.generate(b['text'], b['text_mask'], b['speaker'], prompt_mel=prompt, total_frames=torch.tensor([80, 60]),
+                                 n_steps=4, cfg_scale=cfg_scale, generator=self.g)
+                self.assertEqual([tuple(o.shape) for o in out], [(50, V.N_MELS), (30, V.N_MELS)])
+                self.assertTrue(all(torch.isfinite(o).all() for o in out))
+            out = m.generate(b['text'], b['text_mask'], b['speaker'], n_steps=2, cfg_scale=2.0, generator=self.g)
+            self.assertTrue(all(o.shape[0] >= 8 for o in out))       # duration predictor path
 
     def test_dual_ar_generate_cfg_prompt(self):
         b = self.b
@@ -295,8 +297,9 @@ class TestFrontier(unittest.TestCase):
     def test_defaults_change_nothing(self):
         for kind in KINDS:
             c = V.get_config(kind, 'small')
-            self.assertEqual((c.canon, c.mhc_lanes, c.ctc_weight, c.input_noise), (False, 1, 0.0, 0.0))
-            old = {k: v for k, v in V.config_to_dict(c).items() if k not in ('canon', 'mhc_lanes', 'ctc_weight')}
+            self.assertEqual((c.canon, c.mhc_lanes, c.ctc_weight, c.input_noise, c.backbone_text_drop, c.flow_repeats),
+                             (False, 1, 0.0, 0.0, 0.0, 1))
+            old = {k: v for k, v in V.config_to_dict(c).items() if k not in ('canon', 'mhc_lanes', 'ctc_weight', 'backbone_text_drop')}
             self.assertEqual(V.config_from_dict(old), c)                      # a config saved before the upgrades
             with torch.device('meta'):
                 names = [n for n, _ in V.build_model(kind, 'small').named_parameters()]
@@ -330,7 +333,7 @@ class TestFrontier(unittest.TestCase):
                 m = tiny(kind, cond_drop=0.5, **frontier(kind))
                 opts = V.build_optimizers(m, lr=1e-3, muon_lr=0.02, wd=0.1, opt='normuon')
                 g, got, losses = torch.Generator().manual_seed(1), set(), []
-                for _ in range(8):
+                for _ in range(60 if kind == 'f5_flow' else 8):                  # its lanes take longer to stop being copies
                     out = run_loss(m, b, g)
                     self.assertTrue(torch.isfinite(out['loss']))
                     self.assertEqual('ctc' in out, kind != 'dual_ar_mimi16')
@@ -445,6 +448,7 @@ class TestFrontierDecoding(unittest.TestCase):
             m = tiny(kind, noise=0.05, **frontier(kind)).eval()
             kw = dict(ar_flow=dict(max_patches=4, n_steps=2, prompt_mel=torch.randn(1, 8, V.N_MELS)),
                       mmdit_flow=dict(n_steps=2, prompt_mel=torch.randn(1, 8, V.N_MELS)),
+                      f5_flow=dict(n_steps=2, prompt_mel=torch.randn(1, 8, V.N_MELS)),
                       dual_ar_mimi16=dict(max_frames=4))[kind]
             for o in m.generate(b['text'], b['text_mask'], b['speaker'], generator=g, **kw):
                 self.assertTrue(torch.isfinite(o.float()).all(), kind)
@@ -452,9 +456,10 @@ class TestFrontierDecoding(unittest.TestCase):
 
 class TestPrompt(unittest.TestCase):
     """MMDiTFlowTTS: the keep channel and prompt-consistency inference."""
+    KIND = 'mmdit_flow'
 
     def setUp(self):
-        self.b, self.m, self.Tp = toy_batch(B=2), tiny('mmdit_flow', noise=0.05).eval(), 12
+        self.b, self.m, self.Tp = toy_batch(B=2), tiny(self.KIND, noise=0.05).eval(), 12
         self.prompt = torch.randn(1, self.Tp, V.N_MELS)
 
     def record(self, **kw):
@@ -475,14 +480,15 @@ class TestPrompt(unittest.TestCase):
         x, zero = torch.randn_like(b['mel']), torch.zeros_like(b['mel'])
         on = torch.zeros_like(b['mel_mask']); on[:, 3] = True
         with torch.no_grad():
-            v = [m.velocity(x, zero, k, torch.full((2,), 0.5), H, Hm, b['mel_mask'], b['speaker']) for k in (on, on & False)]
-        self.assertEqual(m.inp.in_features, 2 * V.N_MELS + 1)
+            txt = m.frame_text(H, b['text_mask'].float(), b['text_mask'], b['mel_mask'])
+            v = [m.velocity(x, zero, k, torch.full((2,), 0.5), H, Hm, b['mel_mask'], b['speaker'], txt) for k in (on, on & False)]
+        self.assertEqual(m.inp.in_features, 2 * V.N_MELS + 1 + (0 if txt is None else m.c.text.dim))
         self.assertGreater(float((v[0] - v[1]).abs().max()), 1e-4)
 
     def test_keep_in_training(self):
         b, seen = toy_batch(), []
         for drop in (0.0, 1.0):
-            m = tiny('mmdit_flow', cond_drop=0.0, prompt_drop=drop)
+            m = tiny(self.KIND, cond_drop=0.0, prompt_drop=drop)
             real = m.dit_states
             with mock.patch.object(m, 'dit_states', lambda x, cond, keep, *r: (seen.append((cond, keep)), real(x, cond, keep, *r))[1]):
                 run_loss(m, b, torch.Generator().manual_seed(2))
@@ -521,6 +527,180 @@ class TestPrompt(unittest.TestCase):
             self.assertTrue(torch.allclose(x, x1, atol=1e-5))
 
 
+class TestPromptF5(TestPrompt):
+    """The same checks for F5AlignedFlowTTS."""
+    KIND = 'f5_flow'
+
+
+class TestTextCFG(unittest.TestCase):
+    """ARFlowTTS with backbone_text_drop: text dropout in training, two backbone streams in sampling."""
+
+    def test_off_is_the_old_model(self):
+        b = toy_batch()
+        a, c = tiny('ar_flow', noise=0.05), tiny('ar_flow', noise=0.05, backbone_text_drop=0.5)
+        self.assertEqual({k: v.shape for k, v in a.state_dict().items()}, {k: v.shape for k, v in c.state_dict().items()})
+        g = torch.Generator().manual_seed(3)
+        with mock.patch.object(a.text_enc, 'forward', wraps=a.text_enc.forward) as enc:
+            run_loss(a, b, g)
+        self.assertIsNone(enc.call_args.kwargs['drop'])
+
+    def test_training_steps_and_dropped_rows(self):
+        b = toy_batch()
+        b['mel'], b['mel_mask'] = torch.randn(4, 160, V.N_MELS), torch.ones(4, 160, dtype=torch.bool)
+        torch.manual_seed(0)
+        m = V.build_model('ar_flow', 'small', backbone_text_drop=0.1, cond_drop=0.0, flow_repeats=4, ctc_weight=0.1)
+        opts, losses, head_rows = V.build_optimizers(m, lr=1e-3, muon_lr=0.02, wd=0.1, opt='normuon'), [], []
+        m.head.register_forward_pre_hook(lambda mod, args: head_rows.append(args[0].shape[0]))
+        for seed in range(4):
+            out = run_loss(m, b, torch.Generator().manual_seed(seed))
+            for o in opts:
+                o.zero_grad(set_to_none=True)
+            out['loss'].backward()
+            self.assertTrue(all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None))
+            for o in opts:
+                o.step()
+            losses.append(out['loss'].item())
+        self.assertLess(losses[-1], losses[0], losses)
+        self.assertEqual(head_rows, [4 * 40 * 4] * 4)                                # 4 clips x 40 patches x 4 noise draws
+
+    def test_ctc_skips_exactly_the_dropped_rows(self):
+        b, seen = toy_batch(), []
+        m = tiny('ar_flow', noise=0.05, backbone_text_drop=0.5, ctc_weight=0.1)
+        real_ctc, real_enc = V.char_ctc_loss, m.text_enc.forward
+        def enc(text, mask, drop=None):
+            seen.append(drop)
+            return real_enc(text, mask, drop=drop)
+        def ctc(logits, in_len, text, text_len):
+            seen.append(text_len)
+            return real_ctc(logits, in_len, text, text_len)
+        kinds = set()
+        with mock.patch.object(V, 'char_ctc_loss', ctc), mock.patch.object(m.text_enc, 'forward', enc):
+            for seed in range(6):
+                run_loss(m, b, torch.Generator().manual_seed(seed))
+                drop, tlen = seen[-2:]
+                kinds |= set(drop.tolist())
+                self.assertEqual(tlen.tolist(), [0 if d else n for d, n in zip(drop.tolist(), b['text_mask'].sum(1).tolist())])
+        self.assertEqual(kinds, {True, False})
+
+    def test_dropped_rows_do_not_see_the_text(self):
+        b, m = toy_batch(), tiny('ar_flow', noise=0.05, backbone_text_drop=1.0, cond_drop=0.0).eval()
+        other = dict(b, text=torch.where(b['text_mask'], (b['text'] + 7 - 16) % 57 + 16, b['text']))
+        with torch.no_grad():
+            x, y = (float(run_loss(m, q, torch.Generator().manual_seed(1))['loss']) for q in (b, other))
+        self.assertEqual(x, y)
+
+    @torch.no_grad()
+    def reference(self, m, b, prompt, n, cfg_scale, seed):
+        """generate() written the slow way: both streams recomputed from the start at every patch, no caches, no doubled batch."""
+        P, M, B = m.c.patch, m.c.n_mels, 2
+        g = torch.Generator().manual_seed(seed)
+        enc = [m.text_enc(b['text'], b['text_mask'], drop=d) for d in (None, torch.ones(B, dtype=torch.bool))]
+        pm = prompt.reshape(1, -1, P * M).expand(B, -1, -1)
+        for _ in range(n):
+            hc, hu = (m.backbone_states(m.embed_inputs(pm, bos=True), H, Hm, b['speaker'])[:, -1] for H, Hm in enc)
+            prev = pm[:, -1].view(B, P, M)
+            vel = lambda x, t, guided: (m.head(x, t, hc, prev), m.head(x, t, hu, prev))
+            x = m.fm.solve(vel, 0.7 * torch.randn(B, P, M, generator=g), 3, 'midpoint', -1.0, cfg_scale)
+            pm = torch.cat([pm, x.reshape(B, 1, P * M)], 1)
+        return pm[:, prompt.shape[1] // P:].reshape(B, n * P, M)
+
+    def test_two_cached_streams_match_the_uncached_reference(self):
+        b, prompt = toy_batch(B=2), torch.randn(1, 12, V.N_MELS)
+        for kw in ({}, dict(canon=True, mhc_lanes=4)):
+            m = tiny('ar_flow', noise=0.05, backbone_text_drop=0.1, **kw).eval()
+            m.stop.weight.data.zero_(); m.stop.bias.data.fill_(-20.0)                # never stop
+            gen = lambda **k: torch.stack(m.generate(b['text'], b['text_mask'], b['speaker'], max_patches=6, n_steps=3, temperature=0.7,
+                                                     prompt_mel=prompt, generator=torch.Generator().manual_seed(5), **k))
+            out = gen(cfg_scale=2.0)
+            self.assertEqual(out.shape, (2, 24, V.N_MELS))
+            self.assertLess(float((out - self.reference(m, b, prompt, 6, 2.0, 5)).abs().max()), 1e-3, kw)
+            self.assertTrue(torch.equal(out, gen(cfg_scale=2.0)))                    # deterministic
+            self.assertTrue(torch.equal(out, gen(cfg_scale=2.0, text_cfg=True)))     # on by itself for such a model
+            self.assertFalse(torch.allclose(out, gen(cfg_scale=2.0, text_cfg=False), atol=1e-3))
+            self.assertTrue(torch.equal(gen(cfg_scale=1.0), gen(cfg_scale=1.0, text_cfg=True)))      # nothing to guide
+
+    def test_rows_and_stop_head(self):
+        b = toy_batch(B=2)
+        for drop, text_cfg, rows in ((0.1, None, 4), (0.1, False, 2), (0.0, None, 2), (0.0, True, 4)):
+            m, seen = tiny('ar_flow', noise=0.05, backbone_text_drop=drop).eval(), dict(backbone=set(), stop=set(), head=set())
+            for name, rec in seen.items():
+                getattr(m, name).register_forward_pre_hook(lambda mod, args, rec=rec: rec.add(args[0].shape[0]))
+            m.generate(b['text'], b['text_mask'], b['speaker'], max_patches=3, n_steps=2, cfg_scale=2.0, text_cfg=text_cfg)
+            self.assertEqual(seen, dict(backbone={rows}, stop={2}, head={4}))
+
+
+class TestAlignedText(unittest.TestCase):
+    """F5AlignedFlowTTS: the text on the Mel timeline."""
+
+    def setUp(self):
+        self.tm = V.lengths_to_mask(torch.tensor([10, 6]), 10)
+        self.mm = V.lengths_to_mask(torch.tensor([60, 30]), 60)
+
+    def weights(self, dur):
+        """align_text of one-hot characters = the alignment itself, (B, T, L)."""
+        return V.align_text(torch.eye(10).expand(2, -1, -1) * self.tm[..., None], dur, self.tm, self.mm)
+
+    def test_equal_durations_split_the_clip_evenly(self):
+        a = self.weights(torch.ones(2, 10))
+        self.assertTrue(torch.equal(a[0].argmax(-1), torch.arange(60) // 6))
+        self.assertTrue(torch.equal(a[1, :30].argmax(-1), torch.arange(30) // 5))
+        self.assertTrue(torch.allclose(a.sum(-1), self.mm.float(), atol=1e-5))       # sums to 1 inside the clip, 0 after it
+        self.assertEqual(float(a[1, :, 6:].abs().sum()), 0.0)                        # padding characters are never used
+
+    def test_monotonic_for_any_durations(self):
+        torch.manual_seed(0)
+        for _ in range(20):
+            dur = torch.rand(2, 10) ** 4 * 30
+            a = self.weights(dur)
+            pos = (a * torch.arange(10.0)).sum(-1)
+            self.assertGreaterEqual(float((pos[0, 1:] - pos[0, :-1]).min()), -1e-4)
+            self.assertGreaterEqual(float((pos[1, 1:30] - pos[1, :29]).min()), -1e-4)
+            self.assertTrue(torch.allclose(a, self.weights(dur * 7), atol=1e-4))     # only the relative durations count
+
+    def test_follows_the_durations(self):
+        dur = torch.tensor([[30.0] + [30 / 9] * 9, [5.0] * 6 + [99.0] * 4])          # the first character lasts half the clip
+        a = self.weights(dur)
+        self.assertEqual(int(a[0, 15].argmax()), 0)
+        self.assertGreater(float((a[0, 45] * torch.arange(10.0)).sum()), 4)
+        self.assertEqual(int(a[1, 29].argmax()), 5)                                  # durations of padding are ignored
+
+    def test_gradient_reaches_durations_and_text(self):
+        dur, h = torch.rand(2, 10).add(0.5).requires_grad_(), torch.randn(2, 10, 8, requires_grad=True)
+        (V.align_text(h, dur, self.tm, self.mm) * torch.randn(2, 60, 8)).sum().backward()
+        for g in (dur.grad, h.grad):
+            self.assertTrue(torch.isfinite(g).all() and (g[0].abs().sum() > 1e-3) and float(g[1, 6:].abs().sum()) == 0)
+
+    def test_clip_without_text_is_finite(self):
+        out = V.align_text(torch.zeros(2, 10, 8), torch.zeros(2, 10), torch.zeros(2, 10, dtype=torch.bool), self.mm)
+        self.assertEqual(float(out.abs().sum()), 0.0)
+
+    def test_null_frame_and_given_durations(self):
+        b, calls = toy_batch(), []
+        for drop in (0.0, 1.0):
+            m = tiny('f5_flow', noise=0.05, cond_drop=drop)
+            real = m.dit_states
+            with mock.patch.object(m, 'dit_states', lambda *a: (calls.append(a[-1]), real(*a))[1]):
+                run_loss(m, b, torch.Generator().manual_seed(0))
+        self.assertEqual(calls[0].shape, (4, 37, m.c.text.dim))
+        self.assertTrue(torch.equal(calls[1], m.null_text_frame.expand(4, 37, -1)))
+        dur = torch.rand(4, 20) * b['text_mask'] * 5
+        with mock.patch.object(V, 'align_text', wraps=V.align_text) as al:
+            m(b['text'], b['text_mask'], b['mel'], b['mel_mask'], b['speaker'], durations=dur)
+        self.assertTrue(torch.equal(al.call_args.args[1], dur))                      # an aligner's durations win over the predicted ones
+
+    @torch.no_grad()
+    def test_sampling_aligns_like_training(self):
+        b, seen = toy_batch(B=2), []
+        m = tiny('f5_flow', noise=0.05).eval()
+        real = m.velocity
+        with mock.patch.object(m, 'velocity', lambda *a: (seen.append(a[-1]), real(*a))[1]):
+            m.generate(b['text'], b['text_mask'], b['speaker'], total_frames=torch.tensor([37, 30]), n_steps=2, cfg_scale=2.0)
+        H, _ = m.text_enc(b['text'], b['text_mask'])
+        want = m.frame_text(H, m.dur(H[:, 1:], b['text_mask'].float()), b['text_mask'], V.lengths_to_mask(torch.tensor([37, 30]), 37))
+        self.assertTrue(torch.equal(seen[0][:2], want))
+        self.assertTrue(torch.equal(seen[0][2:], m.null_text_frame.expand(2, 37, -1)))
+
+
 class TestCTC(unittest.TestCase):
     def test_leaves_out_what_cannot_be_aligned(self):
         torch.manual_seed(0)
@@ -539,7 +719,7 @@ class TestCTC(unittest.TestCase):
         self.assertEqual((none.item(), float(logits.grad.abs().sum())), (0.0, 0.0))
 
     def test_models(self):
-        for kind in ('ar_flow', 'mmdit_flow'):
+        for kind in ('ar_flow', 'mmdit_flow', 'f5_flow'):
             for frames, has_ctc in ((200, True), (12, False)):                       # 12 frames for 9-20 characters: too short
                 with self.subTest(kind=kind, frames=frames):
                     b = toy_batch()
@@ -559,8 +739,9 @@ class TestCTC(unittest.TestCase):
     def test_text_dropped_rows_and_dual_ar(self):
         b = toy_batch()
         b['mel'], b['mel_mask'] = torch.randn(4, 200, V.N_MELS), torch.ones(4, 200, dtype=torch.bool)
-        out = run_loss(tiny('mmdit_flow', ctc_weight=0.1, cond_drop=1.0), b)
-        self.assertEqual(float(out['ctc']), 0.0)                                     # the unconditional model never learns text
+        for kind, drop in (('mmdit_flow', dict(cond_drop=1.0)), ('f5_flow', dict(cond_drop=1.0)), ('ar_flow', dict(backbone_text_drop=1.0))):
+            out = run_loss(tiny(kind, ctc_weight=0.1, **drop), b)
+            self.assertEqual(float(out['ctc']), 0.0, kind)                           # the unconditional model never learns text
         with self.assertRaises(ValueError):
             tiny('dual_ar_mimi16', ctc_weight=0.1)
 
@@ -603,10 +784,19 @@ class TestLab(unittest.TestCase):
     def test_flags(self):
         a = L4.parse_args(['--model', 'ar_flow'])
         self.assertEqual((a.opt, a.canon, a.mhc_lanes, a.ctc_weight, a.input_noise), ('muon', False, 1, 0.0, 0.0))
-        for bad in (['--model', 'dual_ar_mimi16', '--ctc_weight', '0.1'], ['--model', 'mmdit_flow', '--input_noise', '0.1'],
-                    ['--model', 'ar_flow', '--mhc_lanes', '0'], ['--model', 'ar_flow', '--opt', 'sgd']):
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-                L4.parse_args(bad)
+        self.assertEqual((a.backbone_text_drop, a.cond_drop, a.flow_repeats, a.eval_wer_every, a.real_frac, a.issai), (0.0, None, 1, 0, 0.0, 0.0))
+        for bad in ('dual_ar_mimi16 --ctc_weight 0.1', 'mmdit_flow --input_noise 0.1', 'ar_flow --mhc_lanes 0', 'ar_flow --opt sgd',
+                    'f5_flow --backbone_text_drop 0.1', 'mmdit_flow --flow_repeats 4', 'ar_flow --flow_repeats 0',
+                    'ar_flow --backbone_text_drop 1.0', 'ar_flow --cond_drop 0', 'ar_flow --eval_wer_every -1',
+                    'ar_flow --real_frac 0.2', 'ar_flow --issai 30 --real_frac 1', 'ar_flow --issai 30 --real_frac 0'):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                L4.parse_args(['--model'] + bad.split())
+        for kind in KINDS:
+            self.assertEqual(L4.parse_args(['--model', kind]).temp, 0.8 if kind == 'dual_ar_mimi16' else 0.7)
+            self.assertEqual(L4.is_mel(kind), kind != 'dual_ar_mimi16')
+        a = L4.parse_args('--model ar_flow --backbone_text_drop 0.1 --cond_drop 0 --flow_repeats 4 --temp 0.6 --issai 30'.split())
+        self.assertEqual((a.backbone_text_drop, a.cond_drop, a.flow_repeats, a.temp, a.issai, a.real_frac), (0.1, 0.0, 4, 0.6, 30.0, 0.2))
+        self.assertEqual(L4.parse_args('--model ar_flow --extra_wavdir x --extra_weight 0.3'.split()).real_frac, 0.3)
 
     def test_launcher_flags_are_valid(self):
         # reads exp/run_v4_bakeoff.sh and gives its command lines to the real parsers (nothing is run)
@@ -630,14 +820,181 @@ class TestLab(unittest.TestCase):
         measured = json.loads(read('exp/bench_s0_pick25.json'))['results']['B']['config']
         self.assertEqual(B, {k: measured[k] for k in B})                       # setting B as measured on pick25
 
-    def test_train_stop_resume(self):
+    def test_stage1_launcher(self):
+        # the command lines of exp/run_v4_stage1.sh through the real parser (nothing is run)
+        sh = read('exp/run_v4_stage1.sh').replace('\\\n', ' ')
+        env = dict(re.findall(r'^([A-Z_0-9]+)=\$\{\1:?-(.*)\}$', sh, re.M), AR=re.search(r'^AR="(.*)"$', sh, re.M).group(1),
+                   EVAL_EVERY='200', EVAL_WER_EVERY='400', OUT='/o', CACHE='/c')
+        self.assertEqual((env['STEPS'], env['BATCH_SECONDS'], env['ISSAI_HOURS']), ('1600', '320', '30'))
+        self.assertIn('EVAL_EVERY=${EVAL_EVERY:-$(part 8)}', sh)
+        self.assertIn('EVAL_WER_EVERY=${EVAL_WER_EVERY:-$(part 4)}', sh)
+        flags = lambda text: shlex.split(re.sub(r'\$(\w+)', lambda m: env[m.group(1)], text))
+        common = flags(re.search(r'--opt "\$opt" (.*) "\$@"', sh).group(1))
+        got = {}
+        for name, model, opt, extra in re.findall(r'^\s*(\w+)\)\s+train \$x (\w+) (\w+)(.*?);;', sh, re.M):
+            a = L4.parse_args(['--run', name, '--model', model, '--opt', opt] + common + flags(extra))
+            self.assertEqual((a.preset, a.steps, a.batch_seconds, a.alania, a.split, a.score, a.allow_held, a.eval_every, a.eval_wer_every),
+                             ('small', 1600, 320.0, [1, 21], 'pick', 99, False, 200, 400))
+            self.assertEqual(a.input_noise, 0.05 if model == 'ar_flow' else 0.0)
+            got[name] = (a.model, a.opt, a.canon, a.mhc_lanes, a.ctc_weight, a.backbone_text_drop, a.cond_drop, a.flow_repeats, a.issai, a.real_frac)
+        off = (0.0, None, 1, 0.0, 0.0)
+        self.assertEqual(got, dict(
+            ar_base=('ar_flow', 'muon', False, 1, 0.0, *off), ar_normuon=('ar_flow', 'normuon', False, 1, 0.0, *off),
+            ar_ctc=('ar_flow', 'muon', False, 1, 0.1, *off), ar_canon=('ar_flow', 'muon', True, 1, 0.0, *off),
+            ar_mhc4=('ar_flow', 'muon', False, 4, 0.0, *off),
+            ar_dual_cfg_r4=('ar_flow', 'normuon', False, 1, 0.1, 0.1, 0.0, 4, 0.0, 0.0),
+            f5_flow=('f5_flow', 'normuon', True, 1, 0.05, *off), dual_ar_mimi16=('dual_ar_mimi16', 'normuon', False, 1, 0.0, *off),
+            ar_real_mix=('ar_flow', 'normuon', True, 4, 0.1, 0.0, None, 1, 30.0, 0.2)))
+        self.assertEqual(re.search(r'^ALL="(.*)"$', sh, re.M).group(1).split(), list(got))
+        self.assertNotIn('allow_held', sh)
+
+    def test_results_table(self):
+        hist = [dict(val_loss=1.0, val_flow=0.2, gap_flow=-0.01), dict(pick25_wer=0.1)]
+        score = dict(wer=0.0307, cer=0.01, utmos=3.592, pauses=1.17, cps=17.7, gen_rtf=0.1)
+        t = L4.results_table(dict(codec=dict(params=43.8e6, minutes=9, hist=[dict(val_loss=5.0)], score=dict(score, wer=0.05)),
+                                  no_score=dict(params=1e6, minutes=1, hist=[]), ar=dict(params=39.1e6, minutes=12.4, hist=hist, score=score))).split('\n')
+        self.assertEqual(t[2], '| ar | 39.1M | 3.1% | 1.0% | 3.59 | 1.17 | 17.7 | 0.2000 | -0.0100 | 0.100 | 12 |')
+        self.assertTrue(t[3].startswith('| codec | 43.8M | 5.0% |') and ' | - | - | ' in t[3])
+        self.assertTrue(t[4].startswith('| no_score |'))
+
+    @staticmethod
+    def wavs(d, n=12, words='merhaba'):
+        rng = np.random.default_rng(0)
+        os.makedirs(d)
+        with open(f'{d}/metadata.jsonl', 'w', encoding='utf-8') as f:
+            for i in range(n):
+                L4.lab.save_wav(f'{d}/{i}.wav', (0.1 * rng.standard_normal(24000 + 1000 * i)).astype(np.float32))
+                f.write(json.dumps(dict(id=str(i), text=f'{words} ' + 'abcdefghijklmnoprstuvyz'[i])) + '\n')
+
+    def test_real_speech_share(self):
         rng = np.random.default_rng(0)
         with tempfile.TemporaryDirectory() as d:
-            os.makedirs(f'{d}/wavs')
-            with open(f'{d}/wavs/metadata.jsonl', 'w', encoding='utf-8') as f:
-                for i in range(12):
-                    L4.lab.save_wav(f'{d}/wavs/{i}.wav', (0.1 * rng.standard_normal(24000 + 1000 * i)).astype(np.float32))
-                    f.write(json.dumps(dict(id=str(i), text='merhaba ' + 'abcdefghijkl'[i])) + '\n')
+            def shard(name, n):
+                lens = rng.integers(20, 200, n)
+                text = rng.integers(16, 70, (n, 9))
+                np.savez(f'{d}/{name}.npz', feat=rng.random((lens.sum(), 4)).astype(np.float16), lens=lens.astype(np.int32),
+                         text=text.reshape(-1).astype(np.int16), text_lens=np.full(n, 9, np.int32), speaker=np.full(n, 4, np.int8))
+                return f'{d}/{name}.npz'
+            main, small, big = shard('z_main', 900), shard('a_small', 30), shard('b_big', 2000)
+            alone = L4.Clips([main])
+            for real in (small, big):                                          # must be repeated | more than an epoch needs
+                clips = L4.Clips([main], real_paths=[real])
+                self.assertTrue(np.array_equal(clips.train_ids, alone.train_ids) and np.array_equal(clips.val_ids, alone.val_ids))
+                self.assertFalse(set(clips.real_train_ids) & set(clips.real_val_ids))
+                self.assertEqual(L4.mel_stats(clips), L4.mel_stats(alone))
+                b = L4.Batches(clips, clips.train_ids, 2000, 0, real_ids=clips.real_train_ids, real_frac=0.2)
+                epochs = []
+                for _ in range(2):
+                    ids = np.concatenate(b.batches); epochs.append(set(ids[ids >= 900]))
+                    self.assertEqual(sorted(ids[ids < 900]), list(clips.train_ids))     # every main clip once
+                    self.assertAlmostEqual(clips.lens[ids[ids >= 900]].sum() / clips.lens[ids].sum(), 0.2, delta=0.005)
+                    self.assertFalse(epochs[-1] & set(clips.real_val_ids))
+                    mixed = [0 < np.mean(np.array(x) >= 900) < 1 for x in b.batches]
+                    self.assertGreater(np.mean(mixed), 0.8 if real == big else 0.4)     # copies of a clip cluster by length
+                    b.plan()
+                self.assertEqual(epochs[0] == epochs[1], real == small)
+            same = [L4.Batches(c, c.train_ids, 2000, 5).batches for c in (alone, clips)]
+            self.assertEqual(*[[list(map(int, x)) for x in b] for b in same])           # real_frac 0: the old order
+
+    @staticmethod
+    def issai_pairs():
+        import soundfile as sf
+        r = np.random.default_rng(0)
+        def voice(f0, noise):                                                   # a buzz with syllables and quiet ends, 16 kHz like the corpus
+            t = np.arange(int(2.4 * 16000)) / 16000
+            x = sum(np.sin(2 * np.pi * f0 * k * t) / k for k in range(1, 12)) * (0.55 + 0.45 * np.sin(2 * np.pi * 4 * t)) * (abs(t - 1.2) < 1)
+            f = io.BytesIO(); sf.write(f, (0.1 * x + noise * r.standard_normal(len(t))).astype(np.float32), 16000, format='WAV')
+            return f.getvalue()
+        for i in range(30):
+            text = ['bu bir deneme cümlesi ' + 'abcdefghijklmnoprstuvyzabcdefg'[i], 'saat 12:30 oldu'][i == 3]
+            yield f'issai:{i}', voice(110 if i % 2 else 220, 0.012 if i == 5 else 0.0005), text, None, dict(licence='MIT')
+
+    def test_issai_gates_hours_and_leaks(self):
+        from pipeline.core import LeakCheck
+        logs = []
+        got = list(L4.iter_issai(1, logs.append, pairs=self.issai_pairs()))
+        self.assertEqual(len(got), 28)
+        self.assertIn("'decimal, date or time': 1", logs[0]); self.assertIn("'noise or music': 1", logs[0])
+        self.assertEqual([spk for _, _, spk in got[:3]], [L4.lab.FEMALE, L4.lab.MALE, L4.lab.FEMALE])
+        x = got[0][0]()
+        self.assertTrue(x.dtype == np.float32 and abs(len(x) / 24000 - 2.2) < 0.1 and abs(20 * np.log10(np.sqrt((x ** 2).mean())) + 20) < 0.5)
+        some = list(L4.iter_issai(10 / 3600, logs.append, pairs=self.issai_pairs()))
+        self.assertEqual(len(some), 5)                                          # 2.2 s each: stops once 10 s are in
+        with tempfile.TemporaryDirectory() as d:
+            src = [('issai_1h', L4.iter_issai(1, logs.append, pairs=self.issai_pairs()))]
+            paths = L4.build_cache(src, d, 'ar_flow', 'cpu', LeakCheck(['Bu bir deneme cümlesi a.']), 16.0, 0, logs.append)
+            self.assertEqual([os.path.basename(p) for p in paths], ['issai_1h_0000.npz'])
+            with np.load(paths[0]) as z:
+                self.assertEqual((len(z['lens']), z['feat'].shape[1]), (26, V.N_MELS))    # the two clips of a benchmark sentence are dropped
+            # the shards can be used again as --issai_dir, other files are refused
+            a = L4.parse_args(['--model', 'ar_flow', '--issai_dir', d])
+            self.assertEqual(L4.real_sources(a, logs.append), ([], paths))
+            np.savez(f'{d}/tokens.npz', tokens=np.zeros(3))
+            with self.assertRaises(SystemExit):
+                L4.real_sources(a, logs.append)
+
+    def test_telemetry_and_real_speech_training(self):
+        """A tiny run with pick25 snapshots and ISSAI speech; the judges and the vocoder are stand-ins."""
+        loads, uses = [], []
+        class FakeJudge:
+            def __init__(self, dev, whisper, log): loads.append(torch.rand(3))       # like a real load, it draws random numbers
+            @contextlib.contextmanager
+            def awake(self): uses.append(1); yield self
+            def hear(self, w): return 'merhaba dünya'
+            def mos(self, w): return 3.0
+        tone = lambda mel: (0.1 * np.sin(np.arange(24000) / 20)).astype(np.float32)
+        temps, real_gen = [], V.ARFlowTTS.generate
+        def gen(model, *a, temperature, **kw):
+            temps.append(temperature)
+            return real_gen(model, *a, temperature=temperature, **dict(kw, max_patches=2, n_steps=1))
+        with tempfile.TemporaryDirectory() as d:
+            self.wavs(f'{d}/wavs')
+            base = ['--model', 'ar_flow', '--preset', 'tiny', '--wavdir', f'{d}/wavs', '--cache', f'{d}/cache', '--out', d, '--steps', '6',
+                    '--eval_every', '2', '--batch_seconds', '6', '--warmup', '1', '--no_leak_check', '--device', 'cpu',
+                    '--backbone_text_drop', '0.1', '--cond_drop', '0', '--flow_repeats', '2', '--issai', '1']
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(L4, 'Judge', FakeJudge), \
+                    mock.patch.object(L4, 'Vocoder', lambda *a: tone), mock.patch.object(V.ARFlowTTS, 'generate', gen), \
+                    mock.patch.object(L4.bench, 'load_items', lambda: [dict(text='merhaba dünya')] * 495), \
+                    mock.patch('pipeline.scrape.issai_pairs', self.issai_pairs):
+                m0, plain = L4.main(base + ['--run', 'plain'])
+                self.assertEqual((loads, uses), ([], []))
+                m1, res = L4.main(base + ['--run', 'snap', '--eval_wer_every', '3', '--score', '10', '--temp', '0.6'])
+            self.assertEqual((len(loads), len(uses)), (1, 3))                  # one load, used at steps 3 and 6 and for the final score
+            self.assertEqual(set(temps), {0.6})
+            for k, v in m0.state_dict().items():
+                self.assertTrue(torch.equal(v, m1.state_dict()[k]), f'a snapshot changed the training: {k}')
+            self.assertEqual([h['step'] for h in res['hist']], [2, 3, 4, 6])
+            self.assertEqual([h['step'] for h in res['hist'] if 'pick25_wer' in h], [3, 6])
+            last, evals = res['hist'][-1], [h for h in res['hist'] if 'val_loss' in h]
+            self.assertEqual([last[f'pick25_{k}'] for k in ('wer', 'cer', 'utmos', 'pauses')], [0.0, 0.0, 3.0, 0.0])
+            self.assertAlmostEqual(last['pick25_cps'], len('merhaba dünya') / 1.0, delta=0.5)
+            self.assertIsNone(evals[0]['delta_val'])
+            for before, e in zip(evals, evals[1:]):
+                self.assertAlmostEqual(e['delta_val'], e['val_loss'] - before['val_loss'], places=3)
+            for e in evals:
+                self.assertAlmostEqual(e['gap_flow'], e['val_flow'] - e['train']['flow'], places=3)
+                self.assertTrue(math.isfinite(e['val_real_flow']))
+            s = res['score']
+            self.assertEqual((s['split'], s['n'], s['temp'], s['wer'], s['pauses']), ('pick', 10, 0.6, 0.0, 0.0))
+            self.assertEqual((res['real_frac'], res['batch_seconds'], res['cfg']['backbone_text_drop']), (0.2, 6.0, 0.1))
+            log = read(f'{d}/snap.log')
+            self.assertIn('pick25 at step 3: WER 0.0% CER 0.0% UTMOS 3.00 pauses 0.00 cps', log)
+            self.assertIn('"gap_flow"', log); self.assertIn('"delta_val"', log); self.assertIn('real speech: 20% of the audio', log)
+            self.assertIn('| snap |', L4.results_table(json.loads(read(f'{d}/results_v4.json'))))
+            self.assertTrue(os.path.exists(f'{d}/cache/mel/issai_1h_0000.npz'))
+
+    def test_f5_trains(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            self.wavs(f'{d}/wavs')
+            _, res = L4.main(['--model', 'f5_flow', '--preset', 'tiny', '--wavdir', f'{d}/wavs', '--cache', f'{d}/c', '--out', d, '--steps', '2',
+                              '--batch_seconds', '6', '--no_leak_check', '--device', 'cpu', '--opt', 'normuon', '--canon', '--ctc_weight', '0.05'])
+            self.assertTrue(all(math.isfinite(res['hist'][-1][k]) for k in ('val_flow', 'val_dur', 'val_ctc', 'gap_flow')))
+            m, _ = L4.load_run(f'{d}/f5_flow_tiny.pt')
+            self.assertIsInstance(m, V.F5AlignedFlowTTS)
+
+    def test_train_stop_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.wavs(f'{d}/wavs')
             args = ['--model', 'ar_flow', '--preset', 'tiny', '--run', 't', '--wavdir', f'{d}/wavs', '--cache', f'{d}/cache', '--out', d,
                     '--steps', '4', '--eval_every', '2', '--log_every', '1', '--batch_seconds', '6', '--warmup', '1', '--no_leak_check',
                     '--device', 'cpu', '--opt', 'normuon', '--canon', '--mhc_lanes', '2', '--ctc_weight', '0.1', '--input_noise', '0.05']
@@ -650,6 +1007,9 @@ class TestLab(unittest.TestCase):
                 L4.main(args)
             with quiet, self.assertRaises(SystemExit):                        # other settings must not load this checkpoint
                 L4.main(args[:args.index('--canon')] + args[args.index('--canon') + 1:])
+            st = torch.load(f'{d}/t_resume.pt', weights_only=False)           # as written before these settings existed
+            del st['setup']['cfg']['backbone_text_drop'], st['setup']['real_frac']
+            torch.save(st, f'{d}/t_resume.pt')
             with quiet:
                 _, res = L4.main(args)
             self.assertIn('resumed at step 2', read(f'{d}/t.log'))

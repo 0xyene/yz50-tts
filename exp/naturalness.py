@@ -19,14 +19,9 @@ from lab import FlatLM, SEP, ME, SR, FRAME_RATE, AUDIO_BASE, N_CB_ALL, CB_SIZE, 
 
 itos = {CHAR_BASE + i: c for i, c in enumerate(CHARS)}
 
-def prosody(w, n_chars=None):
-    # pitch from pyin on voiced frames; pauses = runs of low energy >= 150 ms inside the clip
-    w = w.astype(np.float32)
-    f0, vflag, _ = librosa.pyin(w, fmin=60, fmax=400, sr=SR, frame_length=1024, hop_length=240)
-    v = f0[vflag & ~np.isnan(f0)]
-    st = 12 * np.log2(v / np.median(v)) if len(v) > 10 else np.array([0.0])
-    d = np.abs(np.diff(st)) if len(st) > 2 else np.array([0.0])
-    rms = librosa.feature.rms(y=w, frame_length=1024, hop_length=240)[0]
+def pace(w, n_chars=None):
+    # pauses = runs of low energy >= 150 ms inside the clip; pace without the silence at the ends. {} for a silent clip
+    rms = librosa.feature.rms(y=w.astype(np.float32), frame_length=1024, hop_length=240)[0]
     on = np.where(rms > 0.1 * rms.max())[0]
     if len(on) == 0: return {}
     core = rms[on[0]:on[-1] + 1] < 0.1 * rms.max()
@@ -37,11 +32,21 @@ def prosody(w, n_chars=None):
             if r: runs.append(r); r = 0
     pauses = [x for x in runs if x * 0.01 >= 0.15]
     dur = (on[-1] - on[0] + 1) * 0.01
-    out = dict(pitch_sd_st=float(np.std(st)), pitch_range_st=float(np.percentile(st, 90) - np.percentile(st, 10)),
-               pitch_move_st=float(np.mean(d)), voiced=float(vflag.mean()), pauses=len(pauses),
-               pause_s=float(sum(pauses) * 0.01), dur_s=float(dur), f0_med=float(np.median(v)) if len(v) else 0.0)
+    out = dict(pauses=len(pauses), pause_s=float(sum(pauses) * 0.01), dur_s=float(dur))
     if n_chars: out['chars_per_s'] = n_chars / dur
     return out
+
+def prosody(w, n_chars=None):
+    # pitch from pyin on voiced frames, plus pace()
+    w = w.astype(np.float32)
+    f0, vflag, _ = librosa.pyin(w, fmin=60, fmax=400, sr=SR, frame_length=1024, hop_length=240)
+    v = f0[vflag & ~np.isnan(f0)]
+    st = 12 * np.log2(v / np.median(v)) if len(v) > 10 else np.array([0.0])
+    d = np.abs(np.diff(st)) if len(st) > 2 else np.array([0.0])
+    p = pace(w, n_chars)
+    if not p: return {}
+    return dict(pitch_sd_st=float(np.std(st)), pitch_range_st=float(np.percentile(st, 90) - np.percentile(st, 10)),
+                pitch_move_st=float(np.mean(d)), voiced=float(vflag.mean()), f0_med=float(np.median(v)) if len(v) else 0.0, **p)
 
 def samples(path):
     d = np.load(path); t, l = d['tokens'].astype(np.int64), d['lens']
