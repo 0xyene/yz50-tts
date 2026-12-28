@@ -19,8 +19,9 @@
 #                 To see what the real speech does, set REAL_MIX_FLAGS to the flags of a run you also have without it,
 #                 for example REAL_MIX_FLAGS="" against ar_normuon
 #
-# Settings (environment, whole numbers): STEPS=1600 BATCH_SECONDS=320 (A100: 1600 x 320 s = 142 h), EVAL_EVERY=STEPS/8,
-# EVAL_WER_EVERY=STEPS/4 (pick25 spoken and judged; 0 = off), ISSAI_HOURS=30, OUT, CACHE, DRIVE_DIR.
+# Settings (environment, whole numbers): STEPS=4000 BATCH_SECONDS=320 (A100: 4000 x 320 s = 355 h ~ 5 epochs, letting
+# train/val divergence show clearly while --save_every saves bf16 EMA milestone checkpoints every 1,000 steps),
+# EVAL_EVERY=500, EVAL_WER_EVERY=1000 (pick25 spoken and judged; 0 = off), SAVE_EVERY=1000, ISSAI_HOURS=30, OUT, CACHE, DRIVE_DIR.
 # Every run is scored on pick (99 sentences, never the held-out 396). Results go to Drive experiments/v4_stage1. Run it
 # again after a lost session: finished runs are skipped, a stopped one goes on from its last eval.
 set -uo pipefail
@@ -29,7 +30,7 @@ ALL="ar_base ar_normuon ar_ctc ar_canon ar_mhc4 ar_dual_cfg_r4 f5_flow dual_ar_m
 D=${DRIVE_DIR:-/content/drive/MyDrive/yz50-demo-day}
 OUT=${OUT:-$D/experiments/v4_stage1}
 CACHE=${CACHE:-/content/cache_v4}
-STEPS=${STEPS:-1600}
+STEPS=${STEPS:-4000}
 BATCH_SECONDS=${BATCH_SECONDS:-320}
 ISSAI_HOURS=${ISSAI_HOURS:-30}
 REAL_MIX_FLAGS=${REAL_MIX_FLAGS---canon --mhc_lanes 4 --ctc_weight 0.1}
@@ -52,6 +53,7 @@ done
 part() { echo $(( STEPS / $1 > 0 ? STEPS / $1 : 1 )); }
 EVAL_EVERY=${EVAL_EVERY:-$(part 8)}
 EVAL_WER_EVERY=${EVAL_WER_EVERY:-$(part 4)}
+SAVE_EVERY=${SAVE_EVERY:-$(part 4)}
 
 cd "$(dirname "$0")/.." || exit 2
 echo "to run:$TODO | $STEPS steps x $BATCH_SECONDS s = $((STEPS * BATCH_SECONDS / 3600)) h of audio each"
@@ -83,7 +85,7 @@ train() {      # train RUN MODEL OPTIMISER [extra flags]
   if [ -z "$DRY_RUN" ] && finished "$name"; then echo "$name: done"; return 0; fi
   run "$OUT/$name.console.log" python -u exp/lab_v4_codec.py --run "$name" --model "$model" --opt "$opt" --preset small \
     --alania 1 21 --steps "$STEPS" --batch_seconds "$BATCH_SECONDS" --eval_every "$EVAL_EVERY" --eval_wer_every "$EVAL_WER_EVERY" \
-    --split pick --score 99 --cache "$CACHE" --out "$OUT" "$@"
+    --save_every "$SAVE_EVERY" --split pick --score 99 --cache "$CACHE" --out "$OUT" "$@"
 }
 
 AR="--input_noise 0.05"

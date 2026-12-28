@@ -704,6 +704,14 @@ def train(a, log):
             t_snap = time.time()
             snap = snapshot(step + 1)
             t0 += time.time() - t_snap                          # `minutes` = training only
+        if a.save_every and (step + 1) % a.save_every == 0:
+            os.makedirs(f'{a.out}/ckpts', exist_ok=True)
+            with ema.applied(model):
+                snap_w = {k: v.to(torch.bfloat16) if v.is_floating_point() else v for k, v in model.state_dict().items()}
+            sp = f'{a.out}/ckpts/{run}_step{step + 1:05d}.pt'
+            torch.save(dict(model=snap_w, cfg=V.config_to_dict(cfg), kind=kind, preset=a.preset, mel_norm=stats,
+                            step=step + 1, args=vars(a)), sp + '.part')
+            os.replace(sp + '.part', sp)
         if (step + 1) % a.eval_every == 0 or step + 1 == a.steps:
             e = evaluate()
             tr = {k: float(np.mean([r[k] for r in recent])) for k in recent[-1]}
@@ -785,6 +793,7 @@ def parse_args(argv=None):
     ap.add_argument('--flow_repeats', type=int, default=1, help='ar_flow: noise draws of the flow head per patch and step')
     ap.add_argument('--input_noise', type=float, default=0.0, help='ar_flow: noise on the teacher-forced Mel patches')
     ap.add_argument('--log_every', type=int, default=100); ap.add_argument('--eval_every', type=int, default=1000)
+    ap.add_argument('--save_every', type=int, default=0, help='save compact bf16 EMA milestone checkpoint to <out>/ckpts/ every N steps (0 = off)')
     ap.add_argument('--eval_wer_every', type=int, default=0, help='speak and judge pick25 every N steps (0 = off)')
     ap.add_argument('--samples', action='store_true', help='write demo wavs at every eval')
     ap.add_argument('--score', type=int, default=0, help='sentences of --split to score at the end (0 = skip)')
