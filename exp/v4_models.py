@@ -23,9 +23,15 @@ Opt-in upgrades (ModelConfig; all off by default, and off = the same parameters 
   canon=True     Canon1d, a zero-initialised depthwise convolution on the input of every self-attention and MLP
   mhc_lanes=N    N parallel residual lanes through the main trunk, mixed by doubly stochastic matrices (LaneMix)
   ctc_weight=w   auxiliary character CTC loss on the trunk states (all but DualARMimi16)
+  feat='audiovae2'  frozen AudioVAE2 latents (exp/audiovae2.py, 25 Hz x 64) instead of the 93.75 Hz x 100 log-Mel. The models only
+                 see n_mels and patch; get_config picks 64 and 2 (12.5 AR steps per second) for it
+  ctc_upsample=u ARFlowTTS: u CTC frames per patch, for patches slower than the characters (12.5 Hz against ~18 per second)
+  shortcut=True  flow velocity also conditioned on the step size d, trained to agree with two half steps (Frans et al. 2024):
+                 4-8 Euler steps are then enough
+  use_mas=True   F5AlignedFlowTTS: character durations from monotonic alignment search instead of the clip's length alone
   backbone_text_drop=p  ARFlowTTS: hide the text from the whole backbone for a share p of the utterances; guidance then
                  compares h(text) with h(no text) instead of swapping the head's condition for a null vector
-Canon and mHC start as the exact identity: a fresh model computes the same function as the one without them.
+Canon, mHC and the shortcut branch start as the exact identity: a fresh model computes the same function as without them.
 Prompt-consistency inference (`pci`, on by default) is a sampling option of the two DiT models' generate, not a config field.
 
 Muon: every Linear that is a hidden matrix of a transformer/conformer block is built with `HiddenLinear`. Those, and only
@@ -38,11 +44,13 @@ Presets: `small` (~35-45M, 15-minute A100 ablations), `large` (~250-300M, final 
 import math
 from dataclasses import asdict, dataclass, field, replace
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 N_MELS, MEL_PATCH = 100, 4
+FEATS = {'mel': dict(n_mels=N_MELS, patch=MEL_PATCH), 'audiovae2': dict(n_mels=64, patch=2)}      # get_config's defaults
 TEXT_VOCAB = 128            # lab.py's character ids (CHAR_BASE=16 + 57 chars) fit below 128; 0 = padding
 N_SPEAKERS = 8              # lab.py tags: MALE=4, FEMALE=5, ME=6; 0 = unknown / dropped
 MIMI_CB, MIMI_CODES = 16, 2048
@@ -88,6 +96,12 @@ class ModelConfig:
     mhc_lanes: int = 1                     # residual lanes of the main trunk (1 = plain residual stream)
     ctc_weight: float = 0.0                # all but dual_ar_mimi16: weight of the auxiliary character CTC loss
     backbone_text_drop: float = 0.0        # ar_flow: share of utterances whose text the backbone never sees (text CFG)
+    feat: str = 'mel'                      # what the n_mels numbers per frame are: mel | audiovae2 (a label for the decoder)
+    ctc_upsample: int = 1                  # ar_flow: CTC frames per patch
+    shortcut: bool = False                 # flow models: step-size conditioning + self-consistency training
+    use_mas: bool = False                  # f5_flow: durations from monotonic alignment search
+    mas_tau: float = 0.1                   # use_mas: temperature of the frame-character similarity
+    align_weight: float = 0.1              # use_mas: weight of the alignment loss
 
 
 def config_to_dict(c: ModelConfig):
@@ -117,6 +131,11 @@ def get_config(kind, preset='small', **overrides):
         ('dual_ar_mimi16', 'small'): dict(text=t_small, dim=384, n_layers=6, n_heads=6, head_dim=192, head_layers=3, head_heads=3),
         ('dual_ar_mimi16', 'large'): dict(text=t_large, dim=1024, n_layers=12, n_heads=16, head_dim=512, head_layers=4, head_heads=8),
     }
+    if overrides.get('feat', 'mel') != 'mel':                                # another feature space brings its own shape
+        shape = dict(FEATS[overrides['feat']])
+        if kind == 'ar_flow':                                                # CTC at the frame rate, whatever the patch
+            shape['ctc_upsample'] = overrides.get('patch', shape['patch'])
+        overrides = {**shape, **overrides}
     if preset == 'tiny':
         base = dict(text=t_tiny, dim=64, n_layers=2, n_heads=2, head_dim=64, head_layers=1, head_heads=2, max_len=1024)
     else:
@@ -532,7 +551,14 @@ class FlowMatching:
     steps near t = 0) with classifier-free guidance v = v_u + w (v_c - v_u).
     Prompt-consistency inference: the first Tp frames are known (the prompt), so their path is known too. `solve` puts
     them back on it before every velocity call; integrated freely they drift, since training has no loss on them.
+
+    Shortcut models (Frans et al. 2024, "One Step Diffusion via Shortcut Models") also get the step size d. d = 0 asks for the
+    velocity at time t; d > 0 for the average velocity over [t, t + d], so one Euler step of that size lands where many small
+    ones would. SC_SHARE of the training items learn it from the model itself: the target of a step d is the mean velocity of
+    two steps d / 2. The half steps of the smallest d are asked with d = 0, as in the paper: that is the velocity the data
+    teaches. No item is ever trained at d = 1/32, so a target taken there would rest on nothing.
     """
+    SC_SHARE, SC_SECTIONS, SC_CLIP = 0.25, (2, 4, 8, 16), 20.0       # d = 1 / sections; |velocity| limit, in stds of the data
 
     def __init__(self, sigma_min=1e-5):
         self.sigma_min = sigma_min
@@ -548,6 +574,55 @@ class FlowMatching:
         xt = (1 - (1 - self.sigma_min) * tt) * x0 + tt * x1
         return xt, x1 - (1 - self.sigma_min) * x0
 
+    def training_batch(self, x1, velocity=None, free=None, generator=None):
+        """-> (x_t, t, d, target velocity, rows with a self-consistency target). d and rows are None without `velocity`, which
+        makes it plain flow matching. velocity(x, t, d, rows) -> the model's velocity for the rows (bool mask) of the batch.
+        free: broadcastable to x1, True where the model has to generate; elsewhere the path is known and followed exactly."""
+        N, dev = x1.shape[0], x1.device
+        t = self.sample_t(N, dev, generator)
+        if velocity is None:
+            xt, u = self.path(x1, t, generator=generator)
+            return xt, t, None, u, None
+        rows = torch.rand(N, device=dev, generator=generator) < self.SC_SHARE
+        level = torch.randint(len(self.SC_SECTIONS), (N,), device=dev, generator=generator)
+        sections = torch.tensor(self.SC_SECTIONS, device=dev)[level]
+        k = (torch.rand(N, device=dev, generator=generator) * sections).floor()        # t = k d, from 0 to 1 - d
+        d = torch.where(rows, 1.0 / sections, torch.zeros_like(t))
+        t = torch.where(rows, k / sections, t)
+        xt, u = self.path(x1, t, generator=generator)
+        if bool(rows.any()):
+            u = u.float().clone()
+            u[rows] = self.consistency_target(velocity, xt[rows].float(), t[rows], d[rows], rows, u[rows],
+                                              None if free is None else free[rows])
+        return xt, t, d, u, rows
+
+    @torch.no_grad()
+    def consistency_target(self, velocity, x, t, d, rows, known, free):
+        h = d / 2
+        ask = torch.where(d <= 1 / max(self.SC_SECTIONS), torch.zeros_like(h), h)
+
+        def v(x, t):
+            y = torch.nan_to_num(velocity(x, t, ask, rows).float(), nan=0.0).clamp(-self.SC_CLIP, self.SC_CLIP)
+            return y if free is None else torch.where(free, y, known)
+
+        v1 = v(x, t)
+        v2 = v(x + h.view(-1, *[1] * (x.dim() - 1)) * v1, t + h)
+        torch.clear_autocast_cache()       # autocast keeps the weights it cast here, without a graph: the training pass must not get those
+        return 0.5 * (v1 + v2)
+
+    @staticmethod
+    def loss(v, u, w, rows=None):
+        """Mean squared error over the frames of weight w (v's shape with a last dim of 1) -> (loss, dict to log).
+        `flow` is the plain flow-matching error alone, so runs with and without shortcut stay comparable; `sc` the
+        self-consistency error of `rows`."""
+        e, M = ((v.float() - u.float()) ** 2) * w, v.shape[-1]
+        loss = e.sum() / (w.sum() * M).clamp(min=1)
+        if rows is None:
+            return loss, dict(flow=loss.detach())
+        per, n = e.detach().flatten(1).sum(1), w.float().flatten(1).sum(1) * M
+        share = lambda r: per[r].sum() / n[r].sum().clamp(min=1)
+        return loss, dict(flow=share(~rows), sc=share(rows))
+
     @staticmethod
     def time_grid(n_steps, sway=-1.0, device='cpu'):
         t = torch.linspace(0, 1, n_steps + 1, device=device)
@@ -555,17 +630,19 @@ class FlowMatching:
             t = t + sway * (torch.cos(math.pi / 2 * t) - 1 + t)
         return t
 
-    def solve(self, velocity, x0, n_steps=10, solver='midpoint', sway=-1.0, cfg_scale=1.0, prompt=None):
+    def solve(self, velocity, x0, n_steps=10, solver='midpoint', sway=-1.0, cfg_scale=1.0, prompt=None, shortcut=False):
         """velocity(x, t (B,), guided: bool) -> (v_cond, v_uncond or None). Integrates t: 0 -> 1.
-        prompt (B, Tp, D): data that x[:, :Tp] must reach; it is pinned to its exact path and returned unchanged."""
+        prompt (B, Tp, D): data that x[:, :Tp] must reach; it is pinned to its exact path and returned unchanged.
+        shortcut: velocity gets the step size (B,) as a fourth argument: that of the Euler step, or 0 with midpoint, which
+        needs the velocity at one moment."""
         grid = self.time_grid(n_steps, sway, x0.device)
         Tp = 0 if prompt is None else prompt.shape[1]
 
-        def v(x, t):
+        def v(x, t, d=0.0):
             if Tp:
                 x = torch.cat([(1 - (1 - self.sigma_min) * t) * x0[:, :Tp] + t * prompt, x[:, Tp:]], 1)
             tb = torch.full((x.shape[0],), float(t), device=x.device)
-            vc, vu = velocity(x, tb, cfg_scale != 1.0)
+            vc, vu = velocity(x, tb, cfg_scale != 1.0, *([torch.full_like(tb, float(d))] if shortcut else []))
             return vc if vu is None else vu + cfg_scale * (vc - vu)
 
         x = x0
@@ -573,12 +650,29 @@ class FlowMatching:
             t0, t1 = grid[i], grid[i + 1]
             dt = t1 - t0
             if solver == 'euler':
-                x = x + dt * v(x, t0)
+                x = x + dt * v(x, t0, dt)
             elif solver == 'midpoint':
                 x = x + dt * v(x + 0.5 * dt * v(x, t0), t0 + 0.5 * dt)
             else:
                 raise ValueError(solver)
         return torch.cat([prompt, x[:, Tp:]], 1) if Tp else x
+
+
+class StepSize(nn.Module):
+    """Conditioning on the shortcut step size d, added to the time embedding. Its output layer starts at zero: no effect at first."""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.d_emb, self.d_proj = TimestepMLP(dim), zero_linear(dim, dim)
+
+    def forward(self, d):
+        return self.d_proj(self.d_emb(d))
+
+
+def sampler_settings(c, n_steps, solver, sway, default):
+    """Fill in what the caller left open. A shortcut model is trained on equal Euler steps of 1/2 to 1/16, so that is its default."""
+    d = (8, 'euler', 0.0) if c.shortcut else default
+    return tuple(b if a is None else a for a, b in zip((n_steps, solver, sway), d))
 
 
 # ==================================================================== model 1: AR backbone + local flow-matching head
@@ -602,11 +696,15 @@ class LocalFlowHead(nn.Module):
         self.stack = Stack(c.head_layers, d, c.head_heads, adaln_dim=d, qk_norm=c.qk_norm,
                            value_residual=c.value_residual, mlp_ratio=c.mlp_ratio, canon='centered' if c.canon else None)
         self.final = FinalLayer(d, d, c.n_mels)
+        self.step = StepSize(d) if c.shortcut else None
 
-    def forward(self, x_t, t, c, prev):
-        """x_t, prev: (N, P, n_mels); t: (N,); c: (N, dim) -> velocity (N, P, n_mels)."""
+    def forward(self, x_t, t, c, prev, d=None):
+        """x_t, prev: (N, P, n_mels); t: (N,); c: (N, dim); d: (N,) step sizes for a shortcut model, None = 0
+        -> velocity (N, P, n_mels)."""
         h = self.inp(torch.cat([prev, x_t], 1)) + self.pos
         cond = self.t_emb(t).to(h.dtype) + self.c_proj(c)
+        if self.step is not None:
+            cond = cond + self.step(torch.zeros_like(t) if d is None else d).to(h.dtype)
         h = self.stack(h, cond=cond)
         return self.final(h[:, self.P:], cond)
 
@@ -624,6 +722,8 @@ class ARFlowTTS(nn.Module):
 
     def __init__(self, c: ModelConfig):
         super().__init__()
+        if c.use_mas:
+            raise ValueError('use_mas is for f5_flow')
         self.c, P, d = c, c.patch, c.dim
         self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual, c.canon)
         self.spk = nn.Embedding(c.n_speakers, d)
@@ -635,7 +735,7 @@ class ARFlowTTS(nn.Module):
                               canon='causal' if c.canon else None)
         self.norm = nn.RMSNorm(d)
         self.stop = nn.Linear(d, 1)
-        self.ctc_head = nn.Linear(d, c.text.vocab) if c.ctc_weight > 0 else None
+        self.ctc_head = nn.Linear(d, c.ctc_upsample * c.text.vocab) if c.ctc_weight > 0 else None
         self.head = LocalFlowHead(c)
         self.fm = FlowMatching(c.sigma_min)
         init_weights(self, c.n_layers)
@@ -662,7 +762,7 @@ class ARFlowTTS(nn.Module):
 
     # ---- training
     def forward(self, text, text_mask, mel, mel_mask, speaker, generator=None):
-        """Returns dict(loss, flow, stop[, ctc]). mel (B, T, n_mels) normalised; mel_mask (B, T) bool; speaker (B,) ids."""
+        """Returns dict(loss, flow, stop[, sc][, ctc]). mel (B, T, n_mels) normalised; mel_mask (B, T) bool; speaker (B,) ids."""
         c, P, M = self.c, self.c.patch, self.c.n_mels
         B = text.shape[0]
         text_drop = None
@@ -696,30 +796,32 @@ class ARFlowTTS(nn.Module):
         drop = torch.rand(N, device=h.device, generator=generator) < c.cond_drop
         cs = torch.where(drop[:, None], self.head.null_c.to(cs.dtype), cs)
         x1, pv = x1.view(N, P, M), pv.view(N, P, M)
-        t = self.fm.sample_t(N, h.device, generator)
-        xt, u = self.fm.path(x1, t, generator=generator)
-        v = self.head(xt, t, cs, pv)
-        w = fm[..., None].to(v.dtype)                                   # padded frames of the last patch don't count
-        flow_loss = (((v.float() - u.float()) ** 2) * w).sum() / (w.sum() * M).clamp(min=1)
-        out = dict(loss=flow_loss + stop_loss, flow=flow_loss.detach(), stop=stop_loss.detach())
+        teacher = (lambda x, t, d, rows: self.head(x, t, cs[rows], pv[rows], d)) if c.shortcut else None
+        xt, t, dt, u, rows = self.fm.training_batch(x1, teacher, fm[..., None], generator)
+        v = self.head(xt, t, cs, pv, dt)
+        flow_loss, parts = self.fm.loss(v, u, fm[..., None].to(v.dtype), rows)      # padded frames of the last patch don't count
+        out = dict(loss=flow_loss + stop_loss, stop=stop_loss.detach(), **parts)
         if self.ctc_head is not None:                                   # not on text-dropped rows: they must stay text-free
             tlen = text_mask.sum(1) if text_drop is None else text_mask.sum(1) * ~text_drop
-            ctc = char_ctc_loss(self.ctc_head(h), pmask.sum(1), text, tlen)
+            up = c.ctc_upsample                                         # (B, n, up * V) -> (B, n * up, V)
+            ctc = char_ctc_loss(self.ctc_head(h).reshape(B, n * up, -1), pmask.sum(1) * up, text, tlen)
             out.update(loss=out['loss'] + c.ctc_weight * ctc, ctc=ctc.detach())
         return out
 
     # ---- sampling
     @torch.no_grad()
-    def generate(self, text, text_mask, speaker, prompt_mel=None, max_patches=400, n_steps=10, cfg_scale=2.0,
-                 solver='midpoint', sway=-1.0, stop_threshold=0.5, temperature=1.0, min_patches=2, generator=None,
+    def generate(self, text, text_mask, speaker, prompt_mel=None, max_patches=400, n_steps=None, cfg_scale=2.0,
+                 solver=None, sway=None, stop_threshold=0.5, temperature=1.0, min_patches=2, generator=None,
                  text_cfg=None):
         """text: prompt text + target text when cloning. prompt_mel: (B or 1, Tp, n_mels) normalised Mel prefix,
         Tp a multiple of `patch`. Returns a list of (T_i, n_mels) normalised Mel tensors (generated part only).
 
         text_cfg: where the unconditional velocity comes from when cfg_scale != 1. True: a second backbone stream that
         gets the same audio but no text, as rows B..2B of one batch with their own KV caches. False: the head's null
-        vector. None: True for a model trained with backbone_text_drop. The stop head only reads the stream with text."""
+        vector. None: True for a model trained with backbone_text_drop. The stop head only reads the stream with text.
+        n_steps, solver, sway: default 10 midpoint steps with sway -1; 8 equal Euler steps for a shortcut model."""
         c, P, M = self.c, self.c.patch, self.c.n_mels
+        n_steps, solver, sway = sampler_settings(c, n_steps, solver, sway, (10, 'midpoint', -1.0))
         B, dev = text.shape[0], text.device
         two = cfg_scale != 1.0 and (c.backbone_text_drop > 0 if text_cfg is None else text_cfg)
         H, H_mask = self.text_enc(text, text_mask)
@@ -740,14 +842,15 @@ class ARFlowTTS(nn.Module):
         n_out = torch.full((B,), max_patches, device=dev)
         null = self.head.null_c.expand(B, -1)
         for i in range(max_patches):
-            def velocity(xt, t, guided, h=h, prev=prev):
+            def velocity(xt, t, guided, d=None, h=h, prev=prev):
                 pv = prev.view(B, P, M)
                 if not guided:
-                    return self.head(xt, t, h, pv), None
-                v = self.head(torch.cat([xt, xt]), torch.cat([t, t]), h if two else torch.cat([h, null]), torch.cat([pv, pv]))
+                    return self.head(xt, t, h, pv, d), None
+                v = self.head(torch.cat([xt, xt]), torch.cat([t, t]), h if two else torch.cat([h, null]), torch.cat([pv, pv]),
+                              None if d is None else torch.cat([d, d]))
                 return v[:B], v[B:]
             x0 = temperature * torch.randn(B, P, M, device=dev, generator=generator)
-            patch = self.fm.solve(velocity, x0, n_steps, solver, sway, cfg_scale).reshape(B, P * M)
+            patch = self.fm.solve(velocity, x0, n_steps, solver, sway, cfg_scale, shortcut=c.shortcut).reshape(B, P * M)
             out.append(patch)
             stop = torch.sigmoid(self.stop(h[:B]).squeeze(-1)) > stop_threshold
             newly = stop & ~done & (i + 1 >= min_patches)
@@ -797,6 +900,8 @@ class MMDiTFlowTTS(nn.Module):
 
     def __init__(self, c: ModelConfig):
         super().__init__()
+        if c.use_mas and not self.frame_text_input:
+            raise ValueError('use_mas is for f5_flow')
         self.c, d = c, c.dim
         self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual, c.canon)
         self.dur = DurationPredictor(c.text.dim)
@@ -808,6 +913,7 @@ class MMDiTFlowTTS(nn.Module):
                          value_residual=c.value_residual, mlp_ratio=c.mlp_ratio, mhc_lanes=c.mhc_lanes,
                          canon='centered' if c.canon else None)
         self.final = FinalLayer(d, d, c.n_mels)
+        self.step = StepSize(d) if c.shortcut else None
         self.ctc_head = nn.Linear(d, c.text.vocab) if c.ctc_weight > 0 else None
         self.fm = FlowMatching(c.sigma_min)
         init_weights(self, c.n_layers)
@@ -816,16 +922,22 @@ class MMDiTFlowTTS(nn.Module):
         """Text on the Mel timeline (B, T, text dim) for the frame tokens. None: this model has only cross-attention."""
         return None
 
-    def dit_states(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, txt=None):
-        """keep_mask (B, T) bool: frames where cond_mel is real. txt: the output of frame_text. Returns DiT hidden states
-        and the conditioning vector."""
+    def align(self, H, text_mask, mel, mel_mask, drop):
+        """(durations (B, L) from an aligner, alignment loss), or None: this model has no aligner."""
+        return None
+
+    def dit_states(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, txt=None, d=None):
+        """keep_mask (B, T) bool: frames where cond_mel is real. txt: the output of frame_text. d (B,): step sizes for a
+        shortcut model, None = 0. Returns DiT hidden states and the conditioning vector."""
         parts = [x_t, cond_mel, keep_mask[..., None].to(x_t.dtype)]
         h = self.inp(torch.cat(parts if txt is None else parts + [txt.to(x_t.dtype)], -1))
         cond = self.t_emb(t).to(h.dtype) + self.spk(speaker)
+        if self.step is not None:
+            cond = cond + self.step(torch.zeros_like(t) if d is None else d).to(h.dtype)
         return self.dit(h, rope=self.rope, key_mask=mel_mask, ctx=H, ctx_mask=H_mask, cond=cond), cond
 
-    def velocity(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, txt=None):
-        return self.final(*self.dit_states(x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, txt))
+    def velocity(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, *txt_d):
+        return self.final(*self.dit_states(x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, *txt_d))
 
     @staticmethod
     def span_mask(mel_mask, generator=None, lo=0.7, hi=1.0):
@@ -850,20 +962,28 @@ class MMDiTFlowTTS(nn.Module):
         span = self.span_mask(mel_mask, generator)
         keep = mel_mask & ~span & ~drop_prompt[:, None]
         cond_mel = mel * keep[..., None].to(mel.dtype)
-        t = self.fm.sample_t(B, mel.device, generator)
-        xt, u = self.fm.path(mel, t, generator=generator)
         d = self.dur(H[:, 1:], text_mask.to(H.dtype))        # from the full text: text dropout only hides it from the DiT
+        aligned = self.align(H, text_mask, mel, mel_mask, drop_all) if durations is None else None
+        if aligned is not None:
+            durations = aligned[0]
         txt = self.frame_text(H, d if durations is None else durations, text_mask, mel_mask, drop_all)
-        h, cond = self.dit_states(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker, txt)
+
+        def teacher(x, t, dt, r):                            # the model on rows r of this batch, for self-consistency targets
+            return self.velocity(x, cond_mel[r], keep[r], t, H[r], H_mask[r], mel_mask[r], speaker[r],
+                                 None if txt is None else txt[r], dt)
+
+        xt, t, dt, u, rows = self.fm.training_batch(mel, teacher if c.shortcut else None, span[..., None], generator)
+        h, cond = self.dit_states(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker, txt, *([dt] if c.shortcut else []))
         v = self.final(h, cond)
-        w = span[..., None].to(v.dtype)
-        flow_loss = (((v.float() - u.float()) ** 2) * w).sum() / (w.sum() * c.n_mels).clamp(min=1)
+        flow_loss, parts = self.fm.loss(v, u, span[..., None].to(v.dtype), rows)
 
         if durations is not None:
             dur_loss = (((torch.log1p(d) - torch.log1p(durations.float())) ** 2) * text_mask).sum() / text_mask.sum()
         else:
             dur_loss = F.mse_loss(torch.log(d.sum(1) + 1), torch.log(mel_mask.sum(1).float() + 1))
-        out = dict(loss=flow_loss + 0.1 * dur_loss, flow=flow_loss.detach(), dur=dur_loss.detach())
+        out = dict(loss=flow_loss + 0.1 * dur_loss, dur=dur_loss.detach(), **parts)
+        if aligned is not None:
+            out.update(loss=out['loss'] + c.align_weight * aligned[1], align=aligned[1].detach())
         if self.ctc_head is not None:                        # not on text-dropped rows: they must stay text-free for CFG
             ctc = char_ctc_loss(self.ctc_head(h), mel_mask.sum(1), text, text_mask.sum(1) * ~drop_all)
             out.update(loss=out['loss'] + c.ctc_weight * ctc, ctc=ctc.detach())
@@ -875,11 +995,13 @@ class MMDiTFlowTTS(nn.Module):
         return self.dur(H[:, 1:], text_mask.to(H.dtype)).sum(1).round().long().clamp(min=8)
 
     @torch.no_grad()
-    def generate(self, text, text_mask, speaker, prompt_mel=None, total_frames=None, n_steps=16, cfg_scale=2.0,
-                 solver='euler', sway=-1.0, temperature=1.0, generator=None, pci=True):
+    def generate(self, text, text_mask, speaker, prompt_mel=None, total_frames=None, n_steps=None, cfg_scale=2.0,
+                 solver=None, sway=None, temperature=1.0, generator=None, pci=True):
         """text: prompt text + target text when cloning; prompt_mel (B or 1, Tp, n_mels) normalised.
         total_frames (B,) includes the prompt; default = duration predictor. Returns list of generated (T_i, n_mels).
-        pci: keep the prompt frames of x_t on their exact flow path (FlowMatching.solve); no effect without a prompt."""
+        pci: keep the prompt frames of x_t on their exact flow path (FlowMatching.solve); no effect without a prompt.
+        n_steps, solver, sway: default 16 Euler steps with sway -1; 8 equal Euler steps for a shortcut model."""
+        n_steps, solver, sway = sampler_settings(self.c, n_steps, solver, sway, (16, 'euler', -1.0))
         B, dev, M = text.shape[0], text.device, self.c.n_mels
         Tp = 0 if prompt_mel is None else prompt_mel.shape[1]
         if total_frames is None:
@@ -896,17 +1018,18 @@ class MMDiTFlowTTS(nn.Module):
         d = self.dur(H[:, 1:], text_mask.to(H.dtype))
         txt, txt_u = (self.frame_text(H, d, text_mask, mel_mask, drop) for drop in (None, hide))
 
-        def velocity(xt, t, guided):
+        def velocity(xt, t, guided, *d):                     # d: the step size, only for a shortcut model
             if not guided:
-                return self.velocity(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker, txt), None
+                return self.velocity(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker, txt, *d), None
             v = self.velocity(torch.cat([xt, xt]), torch.cat([cond_mel, torch.zeros_like(cond_mel)]),
                               torch.cat([keep, torch.zeros_like(keep)]), torch.cat([t, t]), torch.cat([H, Hu]),
                               torch.cat([H_mask, Hu_mask]), torch.cat([mel_mask, mel_mask]), torch.cat([speaker, speaker]),
-                              None if txt is None else torch.cat([txt, txt_u]))
+                              None if txt is None else torch.cat([txt, txt_u]), *(torch.cat([x, x]) for x in d))
             return v[:B], v[B:]
 
         x0 = temperature * torch.randn(B, T, M, device=dev, generator=generator)
-        mel = self.fm.solve(velocity, x0, n_steps, solver, sway, cfg_scale, prompt=cond_mel[:, :Tp] if pci and Tp else None)
+        mel = self.fm.solve(velocity, x0, n_steps, solver, sway, cfg_scale, prompt=cond_mel[:, :Tp] if pci and Tp else None,
+                            shortcut=self.c.shortcut)
         return [mel[b, Tp:int(total_frames[b])] for b in range(B)]
 
 
@@ -931,6 +1054,37 @@ def align_text(h, dur, text_mask, mel_mask, width=0.5):
     return (a.to(h.dtype) @ h) * mel_mask[..., None].to(h.dtype)
 
 
+def monotonic_alignment_search(log_prob, frames=None, chars=None):
+    """The best monotonic alignment of T frames to L characters (Glow-TTS): Viterbi over (stay on the character | go to the next).
+
+    log_prob (B, T, L) or (T, L): score of frame t on character l. frames, chars (B,): valid lengths, default all.
+    Returns integer frames per character, (B, L) or (L,): every character gets at least one, and they add up to the clip's
+    frames. A clip with fewer frames than characters has no such path; its frames are spread evenly (some characters get 0).
+    Runs on the CPU in NumPy, one vectorised step per frame.
+    """
+    if log_prob.dim() == 2:
+        return monotonic_alignment_search(log_prob[None], frames, chars)[0]
+    S = np.nan_to_num(log_prob.detach().cpu().double().numpy(), nan=-1e9, posinf=1e9, neginf=-1e9)
+    B, T, L = S.shape
+    nf = np.full(B, T) if frames is None else torch.as_tensor(frames).cpu().numpy().reshape(B)
+    nl = np.full(B, L) if chars is None else torch.as_tensor(chars).cpu().numpy().reshape(B)
+    Q, moved = np.full((B, L), -np.inf), np.zeros((T, B, L), bool)
+    Q[:, 0] = S[:, 0, 0]
+    for t in range(1, T):
+        before = np.concatenate([np.full((B, 1), -np.inf), Q[:, :-1]], 1)
+        moved[t] = before > Q
+        Q = np.maximum(Q, before) + S[:, t]
+    dur, rows = np.zeros((B, L), np.int64), np.arange(B)
+    ok, at = (nl > 0) & (nf >= nl), np.maximum(nl - 1, 0)
+    for t in range(T - 1, -1, -1):
+        on = ok & (t < nf)
+        dur[rows[on], at[on]] += 1
+        at = at - (on & moved[t, rows, at])
+    for b in np.where(~ok & (nl > 0))[0]:
+        dur[b, :nl[b]] = np.diff(np.arange(nl[b] + 1) * nf[b] // nl[b])
+    return torch.from_numpy(dur).to(log_prob.device)
+
+
 class F5AlignedFlowTTS(MMDiTFlowTTS):
     """MMDiTFlowTTS whose frame tokens also hold the text at that point of the timeline: [x_t ; condition ; keep bit ; text].
 
@@ -940,12 +1094,35 @@ class F5AlignedFlowTTS(MMDiTFlowTTS):
     alike. The predictor learns from the clip's total length and, through the alignment, from the flow loss. If an aligner
     supplies `durations`, training aligns with those. Cross-attention stays for the fine detail.
     CFG: with the text dropped, every frame gets the learned `null_text_frame`.
+
+    use_mas (Antalia-2 Mini): `align_proj` maps the clean frames into the space of the encoder states, monotonic alignment
+    search over their similarity gives every character its whole number of frames, and training aligns with those. The
+    duration predictor learns them directly. The alignment loss is the cross-entropy of picking the path's character for
+    each frame among all characters of the clip: pulling pairs on the path together would alone make all vectors equal.
     """
     frame_text_input = True
 
     def __init__(self, c: ModelConfig):
         super().__init__(c)
         self.null_text_frame = nn.Parameter(torch.zeros(1, 1, c.text.dim))
+        self.align_proj = nn.Linear(c.n_mels, c.text.dim) if c.use_mas else None
+        if c.use_mas:
+            nn.init.normal_(self.align_proj.weight, 0.0, 0.02); nn.init.zeros_(self.align_proj.bias)
+
+    def align(self, H, text_mask, mel, mel_mask, drop):
+        if self.align_proj is None:
+            return None
+        q, k = F.normalize(self.align_proj(mel).float(), dim=-1), F.normalize(H[:, 1:].float(), dim=-1)
+        with torch.autocast(q.device.type, enabled=False):
+            S = (q @ k.transpose(1, 2) - 1) / self.c.mas_tau                         # = -0.5 |q - k|^2 / tau for unit vectors
+        S = S.masked_fill(~text_mask[:, None], -1e4)
+        nf, nl = mel_mask.sum(1), text_mask.sum(1)
+        dur = monotonic_alignment_search(S, nf, nl)
+        frame = torch.arange(mel.shape[1], device=mel.device)[None, :, None]
+        path = (frame >= dur.cumsum(1)[:, None]).sum(-1).clamp(max=text_mask.shape[1] - 1)
+        nll = -S.log_softmax(-1).gather(-1, path[..., None])[..., 0]
+        w = mel_mask & (~drop & (nl > 0) & (nf >= nl))[:, None]                      # not on text-dropped rows, nor without a path
+        return dur, (nll * w).sum() / w.sum().clamp(min=1)
 
     def frame_text(self, H, dur, text_mask, mel_mask, drop=None):
         txt = align_text(H[:, 1:], dur, text_mask, mel_mask)
@@ -966,6 +1143,8 @@ class DualARMimi16(nn.Module):
         super().__init__()
         if c.ctc_weight:
             raise ValueError('ctc_weight is for the Mel models; dual_ar_mimi16 has no CTC head')
+        if c.shortcut or c.use_mas:
+            raise ValueError('shortcut and use_mas are for the flow models')
         self.c, d, K, dd = c, c.dim, c.n_codebooks, c.head_dim
         self.EOS, self.BOS = MIMI_CODES, MIMI_CODES + 1
         self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual, c.canon)

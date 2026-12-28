@@ -18,6 +18,11 @@
 # ar_real_mix     ar_flow on 80% Alania + 20% real ISSAI speech, NorMuon + REAL_MIX_FLAGS (default: Canon, mHC-4, CTC 0.1).
 #                 To see what the real speech does, set REAL_MIX_FLAGS to the flags of a run you also have without it,
 #                 for example REAL_MIX_FLAGS="" against ar_normuon
+# ar_vae2_frontier  ARFlowTTS on frozen AudioVAE2 latents (25 Hz x 64, 48 kHz out; 12.5 AR steps per second, CTC at 25 Hz): NorMuon, Canon,
+#                 mHC-4, text guidance through the whole backbone, 4 noise draws, CTC 0.1, shortcut flow -> 8 sampling steps
+# ar_vae2_real    ar_vae2_frontier on 85% Alania + 15% real studio speech with natural pauses (antalia-voice-corpus)
+# f5_mas_shortcut  F5AlignedFlowTTS on AudioVAE2 latents with durations from monotonic alignment search and shortcut flow (8 steps)
+# The three AudioVAE2 runs share one more feature cache, $CACHE/audiovae2: the first of them downloads and encodes Alania again.
 #
 # Settings (environment, whole numbers): STEPS=4000 BATCH_SECONDS=320 (A100: 4000 x 320 s = 355 h ~ 5 epochs, letting
 # train/val divergence show clearly while --save_every saves bf16 EMA milestone checkpoints every 1,000 steps),
@@ -26,7 +31,7 @@
 # again after a lost session: finished runs are skipped, a stopped one goes on from its last eval.
 set -uo pipefail
 
-ALL="ar_base ar_normuon ar_ctc ar_canon ar_mhc4 ar_dual_cfg_r4 f5_flow dual_ar_mimi16 ar_real_mix"
+ALL="ar_base ar_normuon ar_ctc ar_canon ar_mhc4 ar_dual_cfg_r4 f5_flow dual_ar_mimi16 ar_real_mix ar_vae2_frontier ar_vae2_real f5_mas_shortcut"
 D=${DRIVE_DIR:-/content/drive/MyDrive/yz50-demo-day}
 OUT=${OUT:-$D/experiments/v4_stage1}
 CACHE=${CACHE:-/content/cache_v4}
@@ -89,6 +94,7 @@ train() {      # train RUN MODEL OPTIMISER [extra flags]
 }
 
 AR="--input_noise 0.05"
+VAE_AR="--feat audiovae2 --patch 2 --ctc_upsample 2 --canon --mhc_lanes 4 --backbone_text_drop 0.1 --cond_drop 0.0 --flow_repeats 4 --ctc_weight 0.1 --shortcut --n_steps 8"
 FAILED=''
 for x in $TODO; do
   echo "== $x $(date '+%H:%M')"
@@ -102,6 +108,9 @@ for x in $TODO; do
     f5_flow)        train $x f5_flow normuon --canon --ctc_weight 0.05 ;;
     dual_ar_mimi16) train $x dual_ar_mimi16 normuon ;;
     ar_real_mix)    train $x ar_flow normuon $AR $REAL_MIX_FLAGS --issai "$ISSAI_HOURS" --real_frac 0.2 ;;
+    ar_vae2_frontier) train $x ar_flow normuon $AR $VAE_AR ;;
+    ar_vae2_real)   train $x ar_flow normuon $AR $VAE_AR --antalia_voice --real_frac 0.15 ;;
+    f5_mas_shortcut) train $x f5_flow normuon --feat audiovae2 --use_mas --shortcut --n_steps 8 --canon --ctc_weight 0.05 ;;
   esac || { echo "!! $x failed, see its console log in $OUT"; FAILED="$FAILED $x"; }
 done
 

@@ -25,12 +25,27 @@ import torch.nn.functional as F
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'exp'))
+import audiovae2 as A  # noqa: E402
 import bench  # noqa: E402
 import lab_v4_codec as L4  # noqa: E402
 import v4_models as V  # noqa: E402
 
 warnings.filterwarnings('ignore', category=UserWarning)
 KINDS = list(V.MODELS)
+FLOW = ('ar_flow', 'mmdit_flow', 'f5_flow')
+VAE = dict(feat='audiovae2', n_mels=64, patch=2, ctc_upsample=2)
+READING = os.path.expanduser('~/yz50-tts-runs/nat/me_raw/r0008.wav')
+
+
+def vae_cached():
+    from huggingface_hub import hf_hub_download
+    try:
+        return bool(hf_hub_download(A.REPO, A.FILE, local_files_only=True))
+    except Exception:
+        return False
+
+
+HAS_VAE = vae_cached()
 RANGES = {'small': (35e6, 45e6), 'large': (250e6, 300e6)}
 
 
@@ -456,10 +471,10 @@ class TestFrontierDecoding(unittest.TestCase):
 
 class TestPrompt(unittest.TestCase):
     """MMDiTFlowTTS: the keep channel and prompt-consistency inference."""
-    KIND = 'mmdit_flow'
+    KIND, OVER = 'mmdit_flow', {}
 
     def setUp(self):
-        self.b, self.m, self.Tp = toy_batch(B=2), tiny(self.KIND, noise=0.05).eval(), 12
+        self.b, self.m, self.Tp = toy_batch(B=2), tiny(self.KIND, noise=0.05, **self.OVER).eval(), 12
         self.prompt = torch.randn(1, self.Tp, V.N_MELS)
 
     def record(self, **kw):
@@ -488,7 +503,7 @@ class TestPrompt(unittest.TestCase):
     def test_keep_in_training(self):
         b, seen = toy_batch(), []
         for drop in (0.0, 1.0):
-            m = tiny(self.KIND, cond_drop=0.0, prompt_drop=drop)
+            m = tiny(self.KIND, cond_drop=0.0, prompt_drop=drop, **self.OVER)
             real = m.dit_states
             with mock.patch.object(m, 'dit_states', lambda x, cond, keep, *r: (seen.append((cond, keep)), real(x, cond, keep, *r))[1]):
                 run_loss(m, b, torch.Generator().manual_seed(2))
@@ -530,6 +545,16 @@ class TestPrompt(unittest.TestCase):
 class TestPromptF5(TestPrompt):
     """The same checks for F5AlignedFlowTTS."""
     KIND = 'f5_flow'
+
+
+class TestPromptF5Shortcut(TestPrompt):
+    """And for F5AlignedFlowTTS with MAS durations and a step-size condition."""
+    KIND, OVER = 'f5_flow', dict(use_mas=True, shortcut=True)
+
+    def setUp(self):
+        super().setUp()
+        off = mock.patch.object(V.FlowMatching, 'SC_SHARE', 0.0)          # one call of dit_states per training step, no teacher calls
+        off.start(); self.addCleanup(off.stop)
 
 
 class TestTextCFG(unittest.TestCase):
@@ -753,6 +778,349 @@ class TestCTC(unittest.TestCase):
         self.assertEqual(stop(0), stop(1))
 
 
+@unittest.skipUnless(HAS_VAE, 'openbmb/VoxCPM2/audiovae.pth is not in the Hugging Face cache')
+class TestAudioVAE2(unittest.TestCase):
+    """The real checkpoint (from_pretrained loads it with strict=True), on a real recording when it is there."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.vae = A.AudioVAE2.from_pretrained('cpu')
+        if os.path.exists(READING):
+            import soundfile as sf
+            x, sr = sf.read(READING, dtype='float32')
+            cls.x, cls.real = A.resample(x, sr, 24000), True
+        else:
+            t = np.arange(48000) / 24000
+            cls.x, cls.real = sum(0.1 / k * np.sin(2 * np.pi * 120 * k * t) for k in range(1, 12)).astype(np.float32), False
+
+    def test_constants_and_checkpoint(self):
+        self.assertEqual((A.VAE_FPS, A.VAE_DIM, A.VAE_OUT_SR, A.VAE_IN_SR), (25.0, 64, 48000, 16000))
+        self.assertEqual((A.HOP_IN * A.VAE_FPS, A.HOP_OUT * A.VAE_FPS), (A.VAE_IN_SR, A.VAE_OUT_SR))
+        self.assertEqual(V.count_params(self.vae), 94_213_954)
+        self.assertFalse(any(p.requires_grad for p in self.vae.parameters()))
+        self.assertNotIn('voxcpm', sys.modules)
+
+    def test_round_trip(self):
+        z = self.vae.encode(self.x, sr=24000)
+        self.assertEqual(tuple(z.shape), (math.ceil(len(self.x) / 24000 * 25), 64))
+        y = self.vae.decode(z)
+        self.assertEqual((y.shape, y.dtype), ((1920 * len(z),), np.float32))
+        self.assertTrue(np.isfinite(y).all() and np.abs(y).max() <= 1 and torch.isfinite(z).all())
+        if self.real:
+            from codec_vs_mel_ceiling import f0_rmse_st, f0_semitones
+            y24 = A.resample(y, 48000, 24000)[:len(self.x)]
+            self.assertGreater(np.corrcoef(y24, self.x)[0, 1], 0.9)              # the waveform itself, no delay
+            self.assertLess(f0_rmse_st(f0_semitones(self.x), f0_semitones(y24)), 0.25)
+
+    def test_batches_change_nothing(self):
+        x = self.x[:48000]
+        short, long = x[:20000], x
+        zs = self.vae.encode_batch([short, long])
+        for z, w in zip(zs, (short, long)):
+            self.assertTrue(torch.allclose(z, self.vae.encode(w), atol=2e-3))       # causal: the padding after a clip is not heard
+        y = self.vae.decode(torch.stack([zs[1], zs[1]]))
+        self.assertEqual(y.shape, (2, 1920 * len(zs[1])))
+        self.assertLess(np.abs(y[1] - self.vae.decode(zs[1])).max(), 1e-3)
+
+    def test_bad_input(self):
+        for bad in (np.zeros(0), np.zeros((2, 100))):
+            with self.assertRaises(ValueError):
+                self.vae.encode(bad)
+        with self.assertRaises(ValueError):
+            self.vae.decode(torch.zeros(5, 100))
+
+
+class TestAudioVAE2Models(unittest.TestCase):
+    def batch(self, T=100):
+        b = toy_batch()
+        b['mel'], b['mel_mask'] = torch.randn(4, T, 64), V.lengths_to_mask(torch.tensor([T, T - 13, T - 30, T - 41]), T)
+        b['mel'] = b['mel'] * b['mel_mask'][..., None]
+        return b
+
+    def test_config(self):
+        for kind in ('ar_flow', 'f5_flow'):
+            c = V.get_config(kind, 'small', feat='audiovae2')
+            self.assertEqual((c.n_mels, c.patch, c.ctc_upsample), (64, 2, 2 if kind == 'ar_flow' else 1))
+        self.assertEqual(V.get_config('ar_flow', feat='audiovae2', patch=4).ctc_upsample, 4)
+        self.assertEqual(V.get_config('ar_flow', feat='audiovae2', patch=4, ctc_upsample=3).ctc_upsample, 3)
+
+    def test_param_counts(self):
+        full = dict(canon=True, mhc_lanes=4, ctc_weight=0.1, shortcut=True, feat='audiovae2')
+        for kind, extra in (('ar_flow', {}), ('f5_flow', dict(use_mas=True))):
+            with torch.device('meta'):
+                n = V.count_params(V.build_model(kind, 'small', **full, **extra))
+            self.assertTrue(35e6 <= n <= 45e6, f'{kind}: {n}')
+
+    def test_ar_trains_and_samples(self):
+        b = self.batch()
+        torch.manual_seed(0)
+        m = V.build_model('ar_flow', 'small', **VAE, shortcut=True, ctc_weight=0.1, backbone_text_drop=0.1, cond_drop=0.0, flow_repeats=2)
+        opts, losses = V.build_optimizers(m, lr=1e-3, muon_lr=0.02, wd=0.1, opt='normuon'), []
+        for _ in range(4):
+            out = run_loss(m, b, torch.Generator().manual_seed(0))
+            self.assertTrue(all(torch.isfinite(v) for v in out.values()), out)
+            self.assertGreater(float(out['ctc']), 0)
+            for o in opts:
+                o.zero_grad(set_to_none=True)
+            out['loss'].backward()
+            self.assertTrue(all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None))
+            for o in opts:
+                o.step()
+            losses.append(out['loss'].item())
+        self.assertLess(losses[-1], losses[0], losses)
+        self.assertGreater(float(m.head.step.d_proj.weight.abs().sum()), 0)
+        m.eval().stop.bias.data.fill_(-20.0); m.stop.weight.data.zero_()
+        for n in (4, 8):
+            seen = []
+            hook = m.head.register_forward_pre_hook(lambda mod, args: seen.append(args[4].clone()))
+            out = m.generate(b['text'], b['text_mask'], b['speaker'], max_patches=3, n_steps=n, prompt_mel=torch.randn(1, 8, 64),
+                             generator=torch.Generator().manual_seed(0))
+            hook.remove()
+            self.assertEqual([tuple(o.shape) for o in out], [(6, 64)] * 4)
+            self.assertTrue(all(torch.isfinite(o).all() for o in out))
+            self.assertEqual(len(seen), 3 * n)                                         # one velocity call per Euler step
+            self.assertTrue(all(torch.allclose(d, torch.full((8,), 1 / n)) for d in seen))    # with d = its size
+
+    def test_ctc_runs_at_the_frame_rate(self):
+        b, seen, real = self.batch(T=30), [], V.char_ctc_loss
+        spy = lambda logits, in_len, *r: (seen.append((logits.shape, in_len.tolist())), real(logits, in_len, *r))[1]
+        for patch, up in ((2, 1), (2, 2), (4, 4)):
+            m = tiny('ar_flow', noise=0.02, **dict(VAE, patch=patch, ctc_upsample=up), ctc_weight=0.1)
+            with mock.patch.object(V, 'char_ctc_loss', spy):
+                out = run_loss(m, dict(b, mel_mask=torch.ones(4, 30, dtype=torch.bool)))
+            n = math.ceil(30 / patch)
+            self.assertEqual(seen[-1], ((4, n * up, V.TEXT_VOCAB), [n * up] * 4))
+            self.assertTrue(torch.isfinite(out['ctc']))
+        # 15 frames of 12.5 Hz are too few for the 20 characters of clip 0; 30 frames of 25 Hz are enough
+        text = torch.arange(20)[None] + 16
+        for up, usable in ((1, False), (2, True)):
+            logits = torch.randn(1, 15 * up, V.TEXT_VOCAB)
+            self.assertEqual(float(V.char_ctc_loss(logits, torch.tensor([15 * up]), text, torch.tensor([20]))) > 0, usable)
+
+
+class TestShortcut(unittest.TestCase):
+    """Step-size conditioning and self-consistency training."""
+
+    def test_fresh_branch_changes_nothing(self):
+        for kind in FLOW:
+            base = tiny(kind, noise=0.05).eval()
+            up = tiny(kind, seed=1, shortcut=True).eval()
+            miss, extra = up.load_state_dict(base.state_dict(), strict=False)
+            self.assertEqual(extra, [])
+            self.assertTrue(miss and all('step.d_' in n for n in miss), miss)
+            b, g = toy_batch(), torch.Generator().manual_seed(0)
+            t, x = torch.rand(4, generator=g), torch.randn(4, 37, V.N_MELS, generator=g)
+            for d in (None, torch.zeros(4), torch.full((4,), 0.25)):
+                with torch.no_grad():
+                    if kind == 'ar_flow':
+                        args = (x[:, :4], t, torch.randn(4, 64, generator=torch.Generator().manual_seed(1)), x[:, 4:8])
+                        a, c = base.head(*args), up.head(*args, d)
+                    else:
+                        H, Hm = base.text_enc(b['text'], b['text_mask'])
+                        txt = base.frame_text(H, b['text_mask'].float(), b['text_mask'], b['mel_mask'])
+                        args = (x, b['mel'], b['mel_mask'], t, H, Hm, b['mel_mask'], b['speaker'], txt)
+                        a, c = base.velocity(*args), up.velocity(*args, d)
+                self.assertGreater(float(a.abs().max()), 1e-3)
+                self.assertTrue(torch.allclose(a, c, atol=1e-5), f'{kind} {d}')
+
+    def test_defaults_are_off(self):
+        for kind in KINDS:
+            c = V.get_config(kind, 'small')
+            self.assertEqual((c.feat, c.ctc_upsample, c.shortcut, c.use_mas), ('mel', 1, False, False))
+            with torch.device('meta'):
+                self.assertFalse([n for n, _ in V.build_model(kind, 'small').named_parameters() if 'step.' in n or 'align_proj' in n])
+        for kind, kw in (('dual_ar_mimi16', dict(shortcut=True)), ('ar_flow', dict(use_mas=True)), ('mmdit_flow', dict(use_mas=True))):
+            with self.assertRaises(ValueError):
+                tiny(kind, **kw)
+
+    def test_training_items(self):
+        fm, x1, calls = V.FlowMatching(), torch.randn(4000, 3, 5), []
+        def velocity(x, t, d, rows):
+            calls.append((x, t, d)); return torch.zeros_like(x) + t[:, None, None]
+        xt, t, d, u, rows = fm.training_batch(x1, velocity, generator=torch.Generator().manual_seed(0))
+        self.assertAlmostEqual(float(rows.float().mean()), 0.25, delta=0.03)
+        self.assertTrue((d[~rows] == 0).all())
+        self.assertEqual(set(d[rows].tolist()), {1 / 16, 1 / 8, 1 / 4, 1 / 2})
+        k = t[rows] / d[rows]
+        self.assertTrue(torch.equal(k, k.round()) and (t[rows] >= 0).all() and (t[rows] + d[rows] <= 1).all())
+        for size in (2, 4, 8, 16):                                                   # every start on the grid is used
+            self.assertEqual(len(set(t[d == 1 / size].tolist())), size)
+        (x_a, t_a, d_a), (x_b, t_b, d_b) = calls                                     # two half steps
+        self.assertTrue(torch.equal(x_a, xt[rows]) and torch.equal(t_a, t[rows]) and torch.equal(d_a, d_b))
+        h = d[rows] / 2
+        self.assertTrue(torch.allclose(t_b, t_a + h) and torch.allclose(x_b, x_a + (h * t_a)[:, None, None]))
+        self.assertTrue(torch.equal(d_a, torch.where(h > 1 / 32, h, torch.zeros_like(h))))     # the smallest rests on d = 0
+        self.assertTrue(torch.allclose(u[rows], (t_a + h / 2)[:, None, None].expand_as(u[rows]), atol=1e-6))
+        self.assertFalse(u.requires_grad)
+        self.assertTrue(torch.allclose((xt + (1 - t)[:, None, None] * u)[~rows], x1[~rows], atol=1e-3))        # the others: plain OT path
+
+    def test_known_frames_follow_their_path_and_targets_are_finite(self):
+        fm, x1 = V.FlowMatching(), torch.randn(400, 6, 5)
+        free = torch.zeros(400, 6, 1, dtype=torch.bool); free[:, 2:] = True
+        calls = []
+        def velocity(x, t, d, rows):
+            calls.append((x, t)); return torch.full_like(x, float('inf'))
+        xt, t, d, u, rows = fm.training_batch(x1, velocity, free, torch.Generator().manual_seed(0))
+        x_mid, t_mid = calls[1]
+        end = x_mid + (1 - t_mid)[:, None, None] * u[rows]
+        self.assertTrue(torch.allclose(end[:, :2], x1[rows][:, :2], atol=1e-3))      # the known frames of the half step are on the path to x1
+        self.assertTrue(torch.isfinite(u).all() and float(u[rows][:, 2:].abs().max()) <= fm.SC_CLIP)
+
+    def test_log_keeps_flow_comparable(self):
+        v, u, w = torch.ones(4, 3, 5), torch.zeros(4, 3, 5), torch.ones(4, 3, 1)
+        v[2:] = 3.0
+        rows = torch.tensor([False, False, True, True])
+        loss, parts = V.FlowMatching.loss(v, u, w, rows)
+        self.assertEqual((float(loss), float(parts['flow']), float(parts['sc'])), (5.0, 1.0, 9.0))
+        self.assertEqual(float(V.FlowMatching.loss(v, u, w, rows & False)[1]['sc']), 0.0)
+
+    def test_autocast_keeps_the_gradients(self):
+        # the teacher pass runs without a graph inside the same autocast region: its cached weights must not reach the training pass
+        for kind in FLOW:
+            m, b = tiny(kind, noise=0.05, shortcut=True), toy_batch()
+            with mock.patch.object(V.FlowMatching, 'SC_SHARE', 0.6), torch.autocast('cpu', dtype=torch.bfloat16):
+                out = run_loss(m, b, torch.Generator().manual_seed(1))
+            self.assertGreater(float(out['sc']), 0)
+            out['loss'].backward()
+            stack = m.head.stack if kind == 'ar_flow' else m.dit
+            for p in (stack.blocks[0].attn.wq.weight, stack.blocks[0].mlp.w_up.weight):
+                self.assertIsNotNone(p.grad, kind); self.assertGreater(float(p.grad.abs().sum()), 0, kind)
+
+    def test_solver_and_defaults(self):
+        fm, x1, x0, seen = V.FlowMatching(), torch.randn(2, 4, 3), torch.randn(2, 4, 3), []
+        vel = lambda x, t, guided, d: (seen.append((round(float(t[0]), 4), round(float(d[0]), 4))), (x1 - x0, None))[1]
+        self.assertTrue(torch.allclose(fm.solve(vel, x0, 4, 'euler', 0.0, shortcut=True), x1, atol=1e-5))
+        self.assertEqual(seen, [(0.0, 0.25), (0.25, 0.25), (0.5, 0.25), (0.75, 0.25)])
+        seen.clear(); fm.solve(vel, x0, 2, 'midpoint', 0.0, shortcut=True)
+        self.assertEqual({d for _, d in seen}, {0.0})
+        for kind, plain in (('ar_flow', (10, 'midpoint', -1.0)), ('f5_flow', (16, 'euler', -1.0))):
+            for on, want in ((False, plain), (True, (8, 'euler', 0.0))):
+                m, b = tiny(kind, shortcut=on).eval(), toy_batch(B=2)
+                with mock.patch.object(m.fm, 'solve', wraps=m.fm.solve) as sv:
+                    m.generate(b['text'], b['text_mask'], b['speaker'], **(dict(max_patches=1) if kind == 'ar_flow' else {}))
+                self.assertEqual(sv.call_args.args[2:5], want)
+                self.assertEqual(sv.call_args.kwargs['shortcut'], on)
+
+    def test_learns_to_take_few_steps(self):
+        """Two-mode toy data, where the plain velocity at t = 0 points to the middle: a trained shortcut model gets there in 1/2 steps."""
+        torch.manual_seed(0)
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.t, self.d = V.TimestepMLP(64), V.StepSize(64)
+                self.a, self.b, self.o = nn.Linear(1, 64), nn.Linear(64, 64), nn.Linear(64, 1)
+            def forward(self, x, t, d):
+                h = self.a(x[:, 0]) + self.t(t) + self.d(d)
+                return self.o(F.silu(self.b(F.silu(h))))[:, None]
+        net, fm = Net(), V.FlowMatching()
+        opt = torch.optim.Adam(net.parameters(), 2e-3)
+        for _ in range(1500):
+            x1 = (torch.randint(2, (256, 1, 1)) * 2 - 1) * 2.0
+            xt, t, d, u, rows = fm.training_batch(x1, lambda x, t, d, r: net(x, t, d))
+            loss, _ = fm.loss(net(xt, t, d), u, torch.ones(256, 1, 1), rows)
+            opt.zero_grad(); loss.backward(); opt.step()
+        x0 = torch.randn(1000, 1, 1)
+        with torch.no_grad():
+            err = {}
+            for on in (True, False):                                                  # 2 steps, told their size or not
+                x = fm.solve(lambda x, t, g, d: (net(x, t, d if on else d * 0), None), x0, 2, 'euler', 0.0, shortcut=True)
+                err[on] = float((x.abs() - 2).abs().mean())
+        self.assertLess(err[True], 0.6 * err[False], err)
+
+
+class TestMAS(unittest.TestCase):
+    def test_matches_brute_force(self):
+        import itertools
+        g = torch.Generator().manual_seed(0)
+        for T, L in ((6, 3), (7, 4), (5, 5), (4, 1)):
+            S = torch.randn(T, L, generator=g)
+            def total(cuts):
+                e = [0, *cuts, T]
+                return sum(float(S[e[l]:e[l + 1], l].sum()) for l in range(L))
+            best = max(itertools.combinations(range(1, T), L - 1), key=total)
+            want = np.diff([0, *best, T]).tolist()
+            dur = V.monotonic_alignment_search(S)
+            self.assertEqual((dur.tolist(), dur.dtype), (want, torch.int64))
+
+    def test_lengths_and_hard_cases(self):
+        S = torch.randn(5, 30, 12, generator=torch.Generator().manual_seed(0))
+        S[4] = float('nan')
+        frames, chars = torch.tensor([30, 17, 5, 9, 30]), torch.tensor([12, 6, 11, 0, 12])
+        dur = V.monotonic_alignment_search(S, frames, chars)
+        self.assertEqual(dur.sum(1).tolist(), [30, 17, 5, 0, 30])                    # 5 frames for 11 characters: still adds up
+        for b, n in enumerate(chars.tolist()):
+            self.assertEqual(float(dur[b, n:].sum()), 0)
+            self.assertGreaterEqual(int(dur[b, :n].min()) if n else 0, 0 if b == 2 else 1 if n else 0)
+        self.assertEqual(dur[1, :6].tolist(), V.monotonic_alignment_search(S[1, :17, :6]).tolist())      # padding has no influence
+
+    def test_model(self):
+        b = toy_batch()
+        b['mel'], b['mel_mask'] = torch.randn(4, 90, 64), V.lengths_to_mask(torch.tensor([90, 70, 41, 55]), 90)
+        m = tiny('f5_flow', use_mas=True, shortcut=True, cond_drop=0.3, canon=True, ctc_weight=0.05, feat='audiovae2')
+        opts, got, losses = V.build_optimizers(m, lr=1e-3, muon_lr=0.02, wd=0.1, opt='normuon'), set(), []
+        self.assertIn(id(m.align_proj.weight), {id(p) for p in opts[0].param_groups[0]['params']})             # AdamW, not Muon
+        for step in range(12):
+            with mock.patch.object(V, 'align_text', wraps=V.align_text) as al, mock.patch.object(m.dur, 'forward', wraps=m.dur.forward):
+                out = run_loss(m, b, torch.Generator().manual_seed(step % 3))
+            dur = al.call_args.args[1]
+            self.assertFalse(dur.is_floating_point())
+            self.assertEqual(dur.sum(1).tolist(), [90, 70, 41, 55])
+            self.assertTrue((dur[b['text_mask']] >= 1).all() and (dur[~b['text_mask']] == 0).all())
+            self.assertTrue(all(torch.isfinite(v) for v in out.values()))
+            self.assertLessEqual({'loss', 'flow', 'sc', 'dur', 'align', 'ctc'}, set(out))
+            for o in opts:
+                o.zero_grad(set_to_none=True)
+            out['loss'].backward()
+            for n, p in m.named_parameters():
+                if p.grad is not None:
+                    self.assertTrue(torch.isfinite(p.grad).all(), n)
+                    if p.grad.abs().max() > 1e-9:
+                        got.add(n)
+            for o in opts:
+                o.step()
+            losses.append(out['loss'].item())
+        self.assertEqual([n for n, _ in m.named_parameters() if n not in got], [])
+        self.assertLess(np.mean(losses[-3:]), np.mean(losses[:3]), losses)
+        for n in (4, 8):
+            for o in m.eval().generate(b['text'], b['text_mask'], b['speaker'], n_steps=n, prompt_mel=torch.randn(1, 6, 64)):
+                self.assertTrue(torch.isfinite(o).all() and o.shape[1] == 64)
+
+    def test_given_durations_and_dropped_rows(self):
+        b = toy_batch()
+        m = tiny('f5_flow', noise=0.05, use_mas=True, cond_drop=1.0)
+        self.assertEqual(float(run_loss(m, b)['align']), 0.0)                         # no text-dropped row in the alignment loss
+        self.assertGreater(float(run_loss(tiny('f5_flow', noise=0.05, use_mas=True, cond_drop=0.0), b)['align']), 0.0)
+        out = m(b['text'], b['text_mask'], b['mel'], b['mel_mask'], b['speaker'], durations=b['text_mask'] * 2)
+        self.assertNotIn('align', out)                                                # an aligner outside the model wins
+
+    def test_finds_a_planted_alignment(self):
+        # every character sounds like its own vector: from the alignment loss alone the search must recover who spoke when
+        g = torch.Generator().manual_seed(0)
+        sound = torch.randn(V.TEXT_VOCAB, 64, generator=g)
+        def batch(B=16, L=12):
+            text, dur = torch.randint(16, 46, (B, L), generator=g), torch.randint(1, 7, (B, L), generator=g)
+            T = int(dur.sum(1).max())
+            mel = torch.zeros(B, T, 64)
+            for i in range(B):
+                x = sound[text[i]].repeat_interleave(dur[i], 0); mel[i, :len(x)] = x
+            return text, dur, mel + 0.3 * torch.randn(mel.shape, generator=g), V.lengths_to_mask(dur.sum(1), T)
+        m = tiny('f5_flow', use_mas=True, n_mels=64)
+        opt = torch.optim.Adam([*m.text_enc.parameters(), *m.align_proj.parameters()], 3e-3)
+        def error():
+            text, dur, mel, mm = batch(32)
+            tm = text > 0
+            with torch.no_grad():
+                found, _ = m.align(m.text_enc(text, tm)[0], tm, mel, mm, torch.zeros(32, dtype=torch.bool))
+            return float((found - dur).abs().float().mean())
+        before = error()
+        for _ in range(150):
+            text, dur, mel, mm = batch()
+            tm = text > 0
+            loss = m.align(m.text_enc(text, tm)[0], tm, mel, mm, torch.zeros(16, dtype=torch.bool))[1]
+            opt.zero_grad(); loss.backward(); opt.step()
+        self.assertLess(error(), 0.15 * before)
+
+
 class TestLab(unittest.TestCase):
     """exp/lab_v4_codec.py: which sentences it scores, its flags, and a real (tiny) training run with a resume."""
     ITEMS = [dict(text=str(i)) for i in range(495)]
@@ -785,7 +1153,13 @@ class TestLab(unittest.TestCase):
         a = L4.parse_args(['--model', 'ar_flow'])
         self.assertEqual((a.opt, a.canon, a.mhc_lanes, a.ctc_weight, a.input_noise), ('muon', False, 1, 0.0, 0.0))
         self.assertEqual((a.backbone_text_drop, a.cond_drop, a.flow_repeats, a.eval_wer_every, a.real_frac, a.issai), (0.0, None, 1, 0, 0.0, 0.0))
-        for bad in ('dual_ar_mimi16 --ctc_weight 0.1', 'mmdit_flow --input_noise 0.1', 'ar_flow --mhc_lanes 0', 'ar_flow --opt sgd',
+        self.assertEqual((a.feat, a.patch, a.ctc_upsample, a.shortcut, a.use_mas, a.n_steps, a.antalia_voice), ('mel', None, None, False, False, 16, False))
+        self.assertEqual(L4.parse_args('--model ar_flow --shortcut'.split()).n_steps, 8)
+        self.assertEqual(L4.parse_args('--model ar_flow --shortcut --n_steps 4'.split()).n_steps, 4)
+        self.assertEqual(L4.parse_args('--model ar_flow --antalia_voice'.split()).real_frac, 0.2)
+        for bad in ('dual_ar_mimi16 --feat audiovae2', 'dual_ar_mimi16 --shortcut', 'dual_ar_mimi16 --n_steps 4', 'f5_flow --patch 2',
+                    'f5_flow --ctc_upsample 2', 'ar_flow --use_mas', 'mmdit_flow --use_mas', 'ar_flow --feat mimi', 'ar_flow --patch 0',
+                    'ar_flow --n_steps 0', 'dual_ar_mimi16 --ctc_weight 0.1', 'mmdit_flow --input_noise 0.1', 'ar_flow --mhc_lanes 0', 'ar_flow --opt sgd',
                     'f5_flow --backbone_text_drop 0.1', 'mmdit_flow --flow_repeats 4', 'ar_flow --flow_repeats 0',
                     'ar_flow --backbone_text_drop 1.0', 'ar_flow --cond_drop 0', 'ar_flow --eval_wer_every -1',
                     'ar_flow --real_frac 0.2', 'ar_flow --issai 30 --real_frac 1', 'ar_flow --issai 30 --real_frac 0'):
@@ -823,7 +1197,7 @@ class TestLab(unittest.TestCase):
     def test_stage1_launcher(self):
         # the command lines of exp/run_v4_stage1.sh through the real parser (nothing is run)
         sh = read('exp/run_v4_stage1.sh').replace('\\\n', ' ')
-        env = dict(re.findall(r'^([A-Z_0-9]+)=\$\{\1:?-(.*)\}$', sh, re.M), AR=re.search(r'^AR="(.*)"$', sh, re.M).group(1),
+        env = dict(re.findall(r'^([A-Z_0-9]+)=\$\{\1:?-(.*)\}$', sh, re.M), **dict(re.findall(r'^((?:VAE_)?AR)="(.*)"$', sh, re.M)),
                    EVAL_EVERY='500', EVAL_WER_EVERY='1000', SAVE_EVERY='1000', OUT='/o', CACHE='/c')
         self.assertEqual((env['STEPS'], env['BATCH_SECONDS'], env['ISSAI_HOURS']), ('4000', '320', '30'))
         self.assertIn('EVAL_EVERY=${EVAL_EVERY:-$(part 8)}', sh)
@@ -831,13 +1205,14 @@ class TestLab(unittest.TestCase):
         self.assertIn('SAVE_EVERY=${SAVE_EVERY:-$(part 4)}', sh)
         flags = lambda text: shlex.split(re.sub(r'\$(\w+)', lambda m: env[m.group(1)], text))
         common = flags(re.search(r'--opt "\$opt" (.*) "\$@"', sh).group(1))
-        got = {}
+        got, new = {}, {}
         for name, model, opt, extra in re.findall(r'^\s*(\w+)\)\s+train \$x (\w+) (\w+)(.*?);;', sh, re.M):
             a = L4.parse_args(['--run', name, '--model', model, '--opt', opt] + common + flags(extra))
             self.assertEqual((a.preset, a.steps, a.batch_seconds, a.alania, a.split, a.score, a.allow_held, a.eval_every, a.eval_wer_every, a.save_every),
                              ('small', 4000, 320.0, [1, 21], 'pick', 99, False, 500, 1000, 1000))
             self.assertEqual(a.input_noise, 0.05 if model == 'ar_flow' else 0.0)
             got[name] = (a.model, a.opt, a.canon, a.mhc_lanes, a.ctc_weight, a.backbone_text_drop, a.cond_drop, a.flow_repeats, a.issai, a.real_frac)
+            new[name] = (a.feat, a.patch, a.ctc_upsample, a.shortcut, a.use_mas, a.n_steps, a.antalia_voice)
         off = (0.0, None, 1, 0.0, 0.0)
         self.assertEqual(got, dict(
             ar_base=('ar_flow', 'muon', False, 1, 0.0, *off), ar_normuon=('ar_flow', 'normuon', False, 1, 0.0, *off),
@@ -845,7 +1220,13 @@ class TestLab(unittest.TestCase):
             ar_mhc4=('ar_flow', 'muon', False, 4, 0.0, *off),
             ar_dual_cfg_r4=('ar_flow', 'normuon', False, 1, 0.1, 0.1, 0.0, 4, 0.0, 0.0),
             f5_flow=('f5_flow', 'normuon', True, 1, 0.05, *off), dual_ar_mimi16=('dual_ar_mimi16', 'normuon', False, 1, 0.0, *off),
-            ar_real_mix=('ar_flow', 'normuon', True, 4, 0.1, 0.0, None, 1, 30.0, 0.2)))
+            ar_real_mix=('ar_flow', 'normuon', True, 4, 0.1, 0.0, None, 1, 30.0, 0.2),
+            ar_vae2_frontier=('ar_flow', 'normuon', True, 4, 0.1, 0.1, 0.0, 4, 0.0, 0.0),
+            ar_vae2_real=('ar_flow', 'normuon', True, 4, 0.1, 0.1, 0.0, 4, 0.0, 0.15),
+            f5_mas_shortcut=('f5_flow', 'normuon', True, 1, 0.05, *off)))
+        self.assertEqual({k: v for k, v in new.items() if v != ('mel', None, None, False, False, 16, False)}, dict(
+            ar_vae2_frontier=('audiovae2', 2, 2, True, False, 8, False), ar_vae2_real=('audiovae2', 2, 2, True, False, 8, True),
+            f5_mas_shortcut=('audiovae2', None, None, True, True, 8, False)))
         self.assertEqual(re.search(r'^ALL="(.*)"$', sh, re.M).group(1).split(), list(got))
         self.assertNotIn('allow_held', sh)
 
@@ -941,8 +1322,8 @@ class TestLab(unittest.TestCase):
             def __init__(self, dev, whisper, log): loads.append(torch.rand(3))       # like a real load, it draws random numbers
             @contextlib.contextmanager
             def awake(self): uses.append(1); yield self
-            def hear(self, w): return 'merhaba dünya'
-            def mos(self, w): return 3.0
+            def hear(self, w, sr): return 'merhaba dünya'
+            def mos(self, w, sr): return 3.0
         tone = lambda mel: (0.1 * np.sin(np.arange(24000) / 20)).astype(np.float32)
         temps, real_gen = [], V.ARFlowTTS.generate
         def gen(model, *a, temperature, **kw):
@@ -983,6 +1364,88 @@ class TestLab(unittest.TestCase):
             self.assertIn('"gap_flow"', log); self.assertIn('"delta_val"', log); self.assertIn('real speech: 20% of the audio', log)
             self.assertIn('| snap |', L4.results_table(json.loads(read(f'{d}/results_v4.json'))))
             self.assertTrue(os.path.exists(f'{d}/cache/mel/issai_1h_0000.npz'))
+
+    def test_antalia_voice(self):
+        def rows(pitch, n=30):
+            for i, (key, audio, text, *_) in enumerate(self.issai_pairs()):
+                yield key, audio if i % 2 == pitch else next(itertools.islice(self.issai_pairs(), pitch, None))[1], text
+        import itertools
+        logs = []
+        for pitch, tag in ((0, L4.lab.FEMALE), (1, L4.lab.MALE)):
+            got = list(L4.iter_antalia(logs.append, 0, rows(pitch)))
+            self.assertGreater(len(got), 25)
+            self.assertEqual({spk for _, _, spk in got}, {tag})                 # one person, one tag
+            self.assertEqual(got[0][0]().dtype, np.float32)
+        self.assertIn("'decimal, date or time': 1", logs[0])
+        with self.assertRaises(SystemExit):
+            L4.iter_antalia(logs.append, 0, [])                                # fails at once, not at the first clip
+        from pipeline.core import LeakCheck
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(L4, 'antalia_rows', lambda: rows(1)):
+            sources, _ = L4.real_sources(L4.parse_args('--model ar_flow --antalia_voice'.split()), logs.append)
+            path, = L4.build_cache(sources, d, 'ar_flow', 'cpu', LeakCheck(['Bu bir deneme cümlesi a.']), 16.0, 0, logs.append)
+            with np.load(path) as z:                                           # the benchmark sentence is dropped (twice in the pairs)
+                self.assertEqual(len(z['lens']), len(got) - 2)
+
+    def test_antalia_files(self):
+        """Which files and columns are read; pyarrow and the Hub are stand-ins."""
+        import types
+        opened = []
+        class Table:
+            names = ['id', 'audio', 'transcript']
+            def __init__(self, f): self.schema_arrow = types.SimpleNamespace(names=self.names)
+            def iter_batches(self, n, columns):
+                assert columns == ['audio', 'transcript']
+                yield types.SimpleNamespace(to_pylist=lambda: [dict(audio=dict(bytes=b'x'), transcript='merhaba')])
+        pq = types.ModuleType('pyarrow.parquet'); pq.ParquetFile = Table
+        pa = types.ModuleType('pyarrow'); pa.parquet = pq
+        files = ['README.md', 'data/test-00000.parquet', 'data/train-00001.parquet', 'data/train-00000.parquet', 'eval/x.parquet']
+        hub = lambda names: mock.patch('huggingface_hub.HfApi', lambda: types.SimpleNamespace(list_repo_files=lambda *a, **k: names))
+        opener = mock.patch('pipeline.scrape.hf_open', lambda repo, f: (opened.append((repo, f)), contextlib.nullcontext())[1])
+        with mock.patch.dict(sys.modules, {'pyarrow': pa, 'pyarrow.parquet': pq}), opener:
+            with hub(files):
+                self.assertEqual([r[1:] for r in L4.antalia_rows()], [(b'x', 'merhaba')] * 2)
+                self.assertEqual(opened, [(L4.ANTALIA, f'data/train-0000{i}.parquet') for i in (0, 1)])
+                Table.names = ['id', 'audio', 'words']
+                with self.assertRaisesRegex(SystemExit, 'words'):
+                    next(L4.antalia_rows())
+            with hub(['a.wav']), self.assertRaisesRegex(SystemExit, 'a.wav'):
+                next(L4.antalia_rows())
+
+    @unittest.skipUnless(HAS_VAE, 'openbmb/VoxCPM2/audiovae.pth is not in the Hugging Face cache')
+    def test_audiovae2_runs(self):
+        """Both AudioVAE2 contenders, tiny: real latents in, 48 kHz audio out, scored with timbre_z."""
+        import wave
+        heard = []
+        class FakeJudge:
+            def __init__(self, *a): pass
+            @contextlib.contextmanager
+            def awake(self): yield self
+            def hear(self, w, sr): heard.append(sr); return 'merhaba dünya'
+            def mos(self, w, sr): return 3.0
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), mock.patch.object(L4, 'Judge', FakeJudge), \
+                mock.patch.object(L4.bench, 'load_items', lambda: [dict(text='merhaba')] * 495):
+            self.wavs(f'{d}/wavs')
+            for model, extra in (('ar_flow', '--patch 2 --ctc_upsample 2 --backbone_text_drop 0.1 --cond_drop 0 --flow_repeats 4 --mhc_lanes 4 --input_noise 0.05'),
+                                 ('f5_flow', '--use_mas')):
+                args = f'--model {model} --run {model} --preset tiny --wavdir {d}/wavs --cache {d}/c --out {d} --steps 2 --batch_seconds 6 ' \
+                       f'--no_leak_check --device cpu --opt normuon --canon --ctc_weight 0.05 --feat audiovae2 --shortcut --n_steps 4 ' \
+                       f'--samples --score 2 --me_raw {d}/wavs {extra}'
+                _, res = L4.main(args.split())
+                last, sc = res['hist'][-1], res['score']
+                self.assertTrue(all(math.isfinite(last[k]) for k in ('val_flow', 'val_sc', 'val_ctc', 'gap_flow')))
+                self.assertEqual('val_align' in last, model == 'f5_flow')
+                self.assertEqual((sc['n_steps'], sc['n']), (4, 2)); self.assertTrue(math.isfinite(sc['timbre_z']))
+                m, norm = L4.load_run(f'{d}/{model}.pt')
+                self.assertEqual((m.c.feat, m.c.n_mels, m.c.shortcut, len(norm[0])), ('audiovae2', 64, True, 64))
+                for f in (f'{model}_score_0.wav', f'{model}_step00002_0.wav'):
+                    with wave.open(f'{d}/wav/{f}') as w:
+                        self.assertEqual(w.getframerate(), 48000)
+            shard, = [f for f in os.listdir(f'{d}/c/audiovae2') if f.endswith('.npz')]
+            with np.load(f'{d}/c/audiovae2/{shard}') as z:
+                self.assertEqual(z['feat'].shape[1], 64)
+                self.assertEqual(z['lens'].tolist(), [math.ceil((24000 + 1000 * i) / 960) for i in range(12)])
+            self.assertIn('timbre_z', L4.results_table(json.loads(read(f'{d}/results_v4.json'))))
+        self.assertEqual(set(heard), {48000})
 
     def test_f5_trains(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
