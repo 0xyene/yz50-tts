@@ -1,7 +1,7 @@
 # Model of TTS v3 (the exp/lab.py architecture: RoPE, SwiGLU, RMSNorm, QK-norm, trained with Muon and 10% text dropout).
 # Copied from exp/lab.py (building blocks + FlatLM) so the app loads v3 checkpoints without the training code.
-# Keep it in step with exp/lab.py.
-import torch, torch.nn as nn
+# Keep it in step with exp/lab.py (tests/test_bench.py checks this).
+import math, torch, torch.nn as nn
 import torch.nn.functional as F
 PAD, BOS, SEP, EOS = 0, 1, 2, 3
 AUDIO_BASE, CB_SIZE = 128, 2048
@@ -32,12 +32,12 @@ class Attn(nn.Module):
             if torch.is_tensor(pos0): cos, sin = rope[0][pos0].unsqueeze(1).to(q.dtype), rope[1][pos0].unsqueeze(1).to(q.dtype)
             else: cos, sin = rope[0][pos0:pos0 + T].to(q.dtype), rope[1][pos0:pos0 + T].to(q.dtype)
             q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        if mask is not None:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-            return s.proj(y.transpose(1, 2).reshape(B, T, C))
         if cache is not None:
             if 'k' in cache: k, v = torch.cat([cache['k'], k], 2), torch.cat([cache['v'], v], 2)
             cache['k'], cache['v'] = k, v
+        if mask is not None:                       # mask: (B, 1, T, keys) bool, True = may attend
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            return s.proj(y.transpose(1, 2).reshape(B, T, C))
         y = F.scaled_dot_product_attention(q, k, v, is_causal=T > 1, dropout_p=s.drop if s.training else 0.0)
         return s.proj(y.transpose(1, 2).reshape(B, T, C))
 
@@ -97,6 +97,24 @@ def init_weights(model, n_layer):
             if m.padding_idx is not None:
                 with torch.no_grad(): m.weight[m.padding_idx].zero_()
 
+# ---------------------------------------------------------------- sampling helpers (identical in exp/lab.py and src/model_v3.py)
+def cfg_scales(cfg_scale, cfg_cb0):
+    # (scale on codebook 0 + EOS, scale on the other codebooks, is the text-free pass needed at all)
+    s0 = cfg_scale if cfg_cb0 is None else cfg_cb0
+    return s0, cfg_scale, s0 != 1.0 or cfg_scale != 1.0
+def guide_logits(cond, uncond, scale): return uncond + scale * (cond - uncond) if scale != 1.0 else cond
+def penalize_seen(logits, seen, pen):
+    # soft repetition penalty on the columns seen: (B, m) of logits: (B, V). Usual rule: divide if > 0, multiply if < 0
+    g = logits.gather(1, seen)
+    return logits.scatter(1, seen, torch.where(g > 0, g / pen, g * pen))
+def sample_top(logits, temp, top_k, gen, min_p=0.0):
+    # top-k, then min-p: drop tokens with prob < min_p * max prob (the best one always stays). Returns (B, 1) columns
+    v, ix = torch.topk(logits / temp, top_k)                       # sorted, so column 0 is the best token
+    if min_p > 0:
+        drop = v < v[:, :1] + math.log(min_p); drop[:, 0] = False  # same test on log-probabilities
+        v = v.masked_fill(drop, float('-inf'))
+    return ix.gather(1, torch.multinomial(F.softmax(v, -1), 1, generator=gen))
+
 # ---------------------------------------------------------------- model 1: one token per position (the v1 design)
 class FlatLM(nn.Module):
     def __init__(s, c):
@@ -154,36 +172,37 @@ class FlatLM(nn.Module):
         return (nll * w).sum() / w.sum(), per_cb, cnt
 
     @torch.no_grad()
-    def generate(s, prompts, max_frames, temp, top_k, gen, cfg_scale=1.0):
+    def generate(s, prompts, max_frames, temp, top_k, gen, cfg_scale=1.0, cfg_cb0=None, min_p=0.0, rep_penalty=1.0, rep_window=24):
         # prompts: list of equal-length [BOS, tag, text..., SEP]. Returns list of (n_frames, K) code arrays.
         # cfg_scale > 1: classifier-free guidance, logits = uncond + scale * (cond - uncond); uncond prompt = [BOS, tag, SEP]
+        # cfg_cb0: own scale for codebook 0 (words + EOS), cfg_scale then steers only codebooks 1..K-1 (sound); None = one scale
+        # min_p: see sample_top. rep_penalty > 1: codebook 0 tokens of the last rep_window frames get less likely (against loops)
         K, B = s.K, len(prompts)
         caches = s.trunk.new_caches()
         x = torch.tensor(prompts, device=s.head.weight.device)
         P = x.shape[1]
         n_max = min(max_frames * K, s.c['block'] - P - 1) // K * K
-        guide = cfg_scale != 1.0
+        s0, s1, guide = cfg_scales(cfg_scale, cfg_cb0)
         if guide:
             ucaches = s.trunk.new_caches()
             ux = torch.tensor([[p[0], p[1], SEP] for p in prompts], device=x.device)
             ulog = s.head(s.hidden(ux, ucaches, 0)[:, -1]).float()
-        def mix(c_, u_): return u_ + cfg_scale * (c_ - u_) if guide else c_
         clog = s.head(s.hidden(x, caches, 0)[:, -1]).float()
-        logits = mix(clog, ulog if guide else None)
+        logits = guide_logits(clog, ulog if guide else None, s0)
         out = torch.zeros(B, n_max, dtype=torch.long, device=x.device)
         done = torch.full((B,), n_max, dtype=torch.long, device=x.device)
         for n in range(n_max):
             k = n % K; lo = AUDIO_BASE + k * CB_SIZE
             mask = torch.full_like(logits, float('-inf')); mask[:, lo:lo + CB_SIZE] = 0
             if k == 0 and n >= K: mask[:, EOS] = 0
-            v, ix = torch.topk((logits + mask) / temp, top_k)
-            tok = ix.gather(1, torch.multinomial(F.softmax(v, -1), 1, generator=gen))
+            if k == 0 and n and rep_penalty != 1.0: logits = penalize_seen(logits, out[:, :n:K][:, -rep_window:], rep_penalty)
+            tok = sample_top(logits + mask, temp, top_k, gen, min_p)
             done[(tok[:, 0] == EOS) & (done == n_max)] = n
             out[:, n] = tok[:, 0]
             if bool((done < n_max).all()): break
             clog = s.head(s.hidden(tok, caches, P + n)[:, -1]).float()
             if guide: ulog = s.head(s.hidden(tok, ucaches, 3 + n)[:, -1]).float()
-            logits = mix(clog, ulog if guide else None)
+            logits = guide_logits(clog, ulog if guide else None, s0 if (n + 1) % K == 0 else s1)
         res = []
         for i in range(B):
             m = int(done[i]) // K
@@ -192,12 +211,13 @@ class FlatLM(nn.Module):
 
 # ---------------------------------------------------------------- fast CPU sampler for one sentence
 @torch.inference_mode()
-def generate_fast(m, prompt, max_frames, temp, top_k, gen, cfg_scale=1.0, on_step=None):
-    # Same sampling rule as FlatLM.generate. Differences: both guidance passes run as one batch (the short text-free prompt
+def generate_fast(m, prompt, max_frames, temp, top_k, gen, cfg_scale=1.0, on_step=None,
+                  cfg_cb0=None, min_p=0.0, rep_penalty=1.0, rep_window=24):
+    # Same sampling rule and options as FlatLM.generate. Differences: both guidance passes run as one batch (the short text-free prompt
     # is left-padded, positions and mask per row), the KV cache is preallocated, and only the logits of the next codebook are computed.
     K, P = m.K, len(prompt)
     n_max = min(max_frames * K, m.c['block'] - P - 1) // K * K; tot = P + n_max
-    guide = cfg_scale != 1.0; B = 2 if guide else 1; pad = P - 3
+    s0, s1, guide = cfg_scales(cfg_scale, cfg_cb0); B = 2 if guide else 1; pad = P - 3
     blocks = [m.trunk.blocks[i] for i in m.trunk.order]; nh = blocks[0].attn.nh; d = m.c['n_embd']; hd = d // nh
     ks = torch.zeros(len(blocks), B, nh, tot, hd); vs = torch.zeros_like(ks)
     rows, ar, ok = [prompt], torch.arange(tot), torch.ones(B, tot, dtype=torch.bool)
@@ -222,9 +242,9 @@ def generate_fast(m, prompt, max_frames, temp, top_k, gen, cfg_scale=1.0, on_ste
         lo = AUDIO_BASE + n % K * CB_SIZE; eos = int(n % K == 0 and n >= K)
         lg = F.linear(h, W[lo:lo + CB_SIZE])
         if eos: lg = torch.cat([F.linear(h, W[EOS:EOS + 1]), lg], 1)
-        if guide: lg = lg[1:] + cfg_scale * (lg[:1] - lg[1:])
-        v, ix = torch.topk(lg / temp, top_k)
-        t = ix[0, torch.multinomial(F.softmax(v, -1), 1, generator=gen)[0, 0]].item() - eos
+        if guide: lg = guide_logits(lg[:1], lg[1:], s0 if n % K == 0 else s1)
+        if n and n % K == 0 and rep_penalty != 1.0: lg = penalize_seen(lg, torch.tensor([out[::K][-rep_window:]]) + eos, rep_penalty)
+        t = sample_top(lg, temp, top_k, gen, min_p).item() - eos
         if t < 0: break
         out.append(t)
         if on_step and n % 40 == 0: on_step(n)

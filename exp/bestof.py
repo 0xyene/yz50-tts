@@ -62,7 +62,7 @@ def main():
         for j, w in enumerate(ws):
             ref = lab.normalize_tr(text); hyp = lab.normalize_tr(hear(w)) or '-'
             p = prosody(w, len(ref)); e = cer(ref, hyp)
-            ok = bool(e <= 0.08) and 12 <= p.get('chars_per_s', 0) <= 24
+            ok = bool(e <= 0.08 and 12 <= p.get('chars_per_s', 0) <= 24)
             # closest prosody to his real readings, pauses where the text has internal punctuation
             d = abs(p.get('pitch_sd_st', 0) - REAL_PITCH_SD) / 1.0 + abs(p.get('pitch_move_st', 0) - REAL_MOVE) / 0.1 \
                 + abs(p.get('pauses', 0) - n_pause) * 0.5
