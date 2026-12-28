@@ -335,7 +335,9 @@ class Synth:
     """Text -> audio with a trained model; mel models via Vocos (or its fallbacks), dual_ar_mimi16 via Mimi."""
 
     def __init__(self, kind, norm, dev, vocoder='auto'):
-        self.kind, self.norm, self.dev = kind, norm, dev
+        self.kind = kind
+        self.norm = None if norm is None else (norm[0].to(dev), norm[1].to(dev))
+        self.dev = dev
         if is_mel(kind):
             self.voc = Vocoder(vocoder, dev)
         else:
@@ -523,7 +525,7 @@ def train(a, log):
             o.step()
         ema.update(model, step)
         seen_s += float(fmask.sum()) / fps
-        recent.append({k: float(v.float().mean()) for k, v in out.items()}); recent = recent[-50:]
+        recent.append({k: float(v.detach().float().mean()) for k, v in out.items()}); recent = recent[-50:]
         if (step + 1) % a.log_every == 0:
             mean = {k: np.mean([r[k] for r in recent]) for k in recent[-1]}
             log(f'[{run}] step {step + 1}/{a.steps} ' + ' '.join(f'{k} {v:.4f}' for k, v in mean.items()) +
