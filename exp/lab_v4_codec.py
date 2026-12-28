@@ -1,7 +1,7 @@
-"""v4 bake-off: train and score ARFlowTTS / MMDiTFlowTTS / DualARMimi16 (exp/v4_models.py) under one budget.
+"""v4 bake-off: train and score the models of exp/v4_models.py under one budget.
 
   # Colab A100, 15-minute small-preset ablation on 20 Alania shards (~71 h), results to Drive when it is mounted:
-  # (exp/run_v4_bakeoff.sh runs the whole bake-off)
+  # (exp/run_v4_bakeoff.sh runs the whole bake-off, exp/run_v4_stage1.sh the 2-epoch screening of more variants)
   python exp/lab_v4_codec.py --model ar_flow --preset small --alania 1 21 --steps 6000 --opt normuon --score 99
   # CPU smoke run on a few local recordings:
   python exp/lab_v4_codec.py --model mmdit_flow --preset tiny --wavdir ~/yz50-tts-runs/nat/me_raw --limit 48 \
@@ -11,6 +11,12 @@ Data. Sources are read once and cached as feature shards in --cache (resumable; 
   --alania A B   Alania parquet shards A..B-1 from the Hub (same source and filters as exp/prep_alania.py)
   --wavdir DIR   DIR/metadata.jsonl lines {"id", "text"[, "speaker"]} + DIR/<id>.wav
   --manifest F   jsonl lines {"audio": path, "text": ...[, "speaker": id]}
+Real speech, mixed into every epoch so that --real_frac of the audio is real (default 0.2 when one of these is given):
+  --issai N      N hours of the ISSAI Turkish Speech Corpus, streamed through the source and gates of pipeline/scrape.py
+  --issai_dir D  real speech filtered earlier: a --wavdir folder, or feature shards (*.npz) written by this script
+  --extra_wavdir D  one more folder of real recordings, same layout as --wavdir
+Mel statistics and the val_* losses come from the main sources only, so runs with and without real speech stay comparable;
+real speech has its own held-out clips (val_real_*).
 Features: mel models get 24 kHz 100-bin log-Mel (n_fft 1024, hop 256 -> 93.75 Hz; exactly the input of
 charactr/vocos-mel-24khz, so `pip install vocos` voices it directly), normalised per bin with stats from the training
 cache; dual_ar_mimi16 gets 16 Mimi codebooks at 12.5 Hz. Every clip whose text matches a Freya-TR-Eval sentence or one
@@ -21,9 +27,16 @@ Training: Muon or NorMuon (--opt) on hidden matrices + AdamW on the rest (v4_mod
 checkpoint, bf16 autocast on GPU, length-bucketed batches capped by --batch_seconds of audio. Checkpoints are atomic and
 the run resumes from <out>/<run>_resume.pt after a lost session, if the model and optimiser settings are still the same.
 
+Telemetry: every --eval_every steps the validation losses of the EMA weights, gap_flow (validation - training flow loss of
+the last 50 steps; gap_loss for dual_ar_mimi16) and delta_val (change of val_loss since the last eval). Every
+--eval_wer_every steps the 25 pick25 sentences are spoken and judged (pick25_wer, _cer, _utmos, _pauses, _cps). The judges
+are loaded once, before training; Whisper leaves the GPU between uses. The snapshot changes nothing about the training: its
+random numbers are its own and its time is not counted in `minutes`.
+
 Scoring: --score N sentences of --split, with the splits of exp/bench.py. pick (every 5th sentence, 99) and pick25 are for
 comparing models; held and full contain the 396 held-out sentences, are for final numbers only and need --allow_held.
 """
+import gc
 import os
 import sys
 import glob
@@ -51,7 +64,7 @@ DEMO = ['Merhaba, bu ses sıfırdan eğitilmiş küçük bir modelden geliyor.',
 
 
 def is_mel(kind):
-    return kind in ('ar_flow', 'mmdit_flow')
+    return kind in ('ar_flow', 'mmdit_flow', 'f5_flow')
 
 
 def default_out():
@@ -110,6 +123,46 @@ def iter_alania(a, b, tmp):
                 yield (lambda r=r: read_audio(r['audio']['bytes'])), r['text_spoken'], \
                     (lab.MALE if r['gender'] == 'male' else lab.FEMALE)
         os.remove(f)
+
+
+def iter_issai(hours, log, pairs=None):
+    """`hours` of ISSAI speech that passes the gates of pipeline/scrape.py: text that can be read aloud, 1-16 s, speaking
+    rate, clipping, SNR >= 20 dB, clear pitch (which also gives the MALE / FEMALE tag). Same source, gates and level as the
+    best_mix run in RESULTS.md. The archive is streamed, never stored; it is in a fixed order, so an interrupted cache
+    can go on where it stopped. The corpus is 16 kHz audio: its Mel is almost empty above 8 kHz (the top 13 bins)."""
+    import collections
+    from pipeline import scrape
+    gates = dict(snr=20.0, speaker=None, mos=None, min_mos=0)
+    kept, reasons = 0.0, collections.Counter()
+    for p in (scrape.issai_pairs() if pairs is None else pairs):
+        if kept >= hours * 3600:
+            break
+        _, x, text, tag, _, why = scrape.prep((*p, gates))
+        if why:
+            reasons[why] += 1; continue
+        kept += len(x) / SR
+        yield (lambda x=x: x), text, tag
+    log(f'issai: {kept / 3600:.2f} h kept, rejected {dict(reasons.most_common())}')
+
+
+def real_sources(a, log):
+    """[(name, iterator)] for build_cache and [finished feature shards] of the real-speech flags."""
+    sources, shards = [], []
+    if a.issai:
+        sources.append((f'issai_{a.issai:g}h', iter_issai(a.issai, log)))
+    for d in (a.issai_dir, a.extra_wavdir):
+        if d and os.path.exists(os.path.join(d, 'metadata.jsonl')):
+            sources.append((f'real_{os.path.basename(os.path.normpath(d))}', iter_wavdir(d, a.speaker)))
+        elif d:
+            found = sorted(p for p in glob.glob(f'{d}/*.npz') if not p.endswith('.part.npz'))
+            if not found:
+                raise SystemExit(f'{d}: neither metadata.jsonl with wavs nor feature shards (*.npz)')
+            for p in found:
+                with np.load(p) as z:
+                    if not {'feat', 'lens', 'text', 'text_lens', 'speaker'} <= set(z.files):
+                        raise SystemExit(f'{p} is not a feature shard of this script (it has {z.files})')
+            shards += found
+    return sources, shards
 
 
 # ==================================================================== feature cache
@@ -184,9 +237,14 @@ def build_cache(sources, cache, kind, dev, leak, max_seconds, limit, log):
 
 
 class Clips:
-    """All cached clips indexed cleanly with disk-backed memmap (so 71h-2000h of Mel fits in <300 MB RAM)."""
+    """All cached clips indexed cleanly with disk-backed memmap (so 71h-2000h of Mel fits in <300 MB RAM).
 
-    def __init__(self, paths, val_mod=100, max_val=300):
+    real_paths: shards of real speech. They get their own real_train_ids / real_val_ids, and train_ids / val_ids are the
+    same as without them."""
+
+    def __init__(self, paths, val_mod=100, max_val=300, real_paths=()):
+        n_main = len(paths)
+        paths = list(paths) + list(real_paths)
         lens, texts, spk = [], [], []
         feat_dim, feat_dtype = None, None
         for p in paths:
@@ -220,11 +278,16 @@ class Clips:
             os.replace(part, mmap_path)
         self.feat = np.memmap(mmap_path, dtype=feat_dtype, mode='r', shape=shape)
         h = np.array([zlib.crc32(t.tobytes()) % val_mod for t in texts])
-        val = np.where(h == 0)[0][:max_val]
-        if len(val) == 0:                                      # tiny caches: still hold something out
-            val = np.arange(len(texts))[-max(1, len(texts) // 10):]
-        mask = np.zeros(len(texts), bool); mask[val] = True
-        self.train_ids, self.val_ids = np.where(~mask)[0], np.where(mask)[0]
+        first_real = sum(len(x) for x in lens[:n_main])
+
+        def split(lo, hi):
+            ids = np.arange(lo, hi)
+            val = ids[h[lo:hi] == 0][:max_val]
+            if len(val) == 0:                                  # tiny caches: still hold something out
+                val = ids[-max(1, len(ids) // 10):]
+            return np.setdiff1d(ids, val), val
+        self.train_ids, self.val_ids = split(0, first_real)
+        self.real_train_ids, self.real_val_ids = split(first_real, len(texts))
 
     def feature(self, i):
         return np.array(self.feat[self.offs[i]:self.offs[i] + self.lens[i]], copy=True)
@@ -237,16 +300,29 @@ def mel_stats(clips, n=2000):
 
 
 class Batches:
-    """Length-bucketed batches with at most `frames` feature frames each (pad included)."""
+    """Length-bucketed batches with at most `frames` feature frames each (pad included).
 
-    def __init__(self, clips, ids, frames, seed, max_batch=128):
+    An epoch is every clip of `ids` once, plus random clips of `real_ids` until they are `real_frac` of its audio. They
+    are shuffled together before the bucketing, so nearly every batch holds both. A real pool larger than its share is
+    sampled anew each epoch. A smaller one is repeated, and copies of a clip (same length) then often share a batch."""
+
+    def __init__(self, clips, ids, frames, seed, max_batch=128, real_ids=(), real_frac=0.0):
         self.clips, self.ids, self.frames, self.max_batch = clips, np.asarray(ids), frames, max_batch
+        self.real_ids, self.real_frac = np.asarray(real_ids, np.int64), real_frac
+        assert not real_frac or len(self.real_ids), 'real_frac needs real clips'
         self.epoch, self.ptr = 0, 0
         self.rng = np.random.default_rng(seed)
         self.plan()
 
+    def draw_real(self):
+        want = self.clips.lens[self.ids].sum() * self.real_frac / (1 - self.real_frac)
+        rounds = math.ceil(want / self.clips.lens[self.real_ids].sum())
+        ids = np.concatenate([self.rng.permutation(self.real_ids) for _ in range(rounds)])
+        return ids[:np.searchsorted(np.cumsum(self.clips.lens[ids]), want) + 1]
+
     def plan(self):
-        ids = self.rng.permutation(self.ids)
+        ids = np.concatenate([self.ids, self.draw_real()]) if self.real_frac else self.ids
+        ids = self.rng.permutation(ids)
         out = []
         for g in range(0, len(ids), 50 * self.max_batch):          # sort inside large random groups
             grp = sorted(ids[g:g + 50 * self.max_batch], key=lambda i: self.clips.lens[i])
@@ -331,6 +407,10 @@ class EMA:
 
 
 # ==================================================================== synthesis + scoring
+def default_temp(kind):
+    return 0.7 if is_mel(kind) else 0.8
+
+
 class Synth:
     """Text -> audio with a trained model; mel models via Vocos (or its fallbacks), dual_ar_mimi16 via Mimi."""
 
@@ -345,7 +425,8 @@ class Synth:
             self.mimi = MimiModel.from_pretrained('kyutai/mimi').to(dev).eval()
 
     @torch.no_grad()
-    def __call__(self, model, texts, speaker, cfg_scale=2.0, n_steps=16, seed=0):
+    def __call__(self, model, texts, speaker, cfg_scale=2.0, n_steps=16, seed=0, temp=None):
+        """temp: scale of the flow models' starting noise / softmax temperature of dual_ar_mimi16; None = default_temp."""
         ids = [lab.encode_text(t) for t in texts]
         L = max(len(x) for x in ids)
         text = torch.zeros(len(ids), L, dtype=torch.long, device=self.dev)
@@ -354,14 +435,15 @@ class Synth:
         tmask = text > 0
         spk = torch.full((len(ids),), speaker, dtype=torch.long, device=self.dev)
         g = torch.Generator(device=self.dev).manual_seed(seed)
-        model.eval()
+        kw = dict(cfg_scale=cfg_scale, generator=g, temperature=default_temp(self.kind) if temp is None else temp)
         if self.kind == 'ar_flow':
-            outs = model.generate(text, tmask, spk, max_patches=int(3 * L + 20), n_steps=n_steps, cfg_scale=cfg_scale,
-                                  generator=g)
-        elif self.kind == 'mmdit_flow':
-            outs = model.generate(text, tmask, spk, n_steps=n_steps, cfg_scale=cfg_scale, generator=g)
+            kw.update(max_patches=int(3 * L + 20), n_steps=n_steps)
+        elif is_mel(self.kind):
+            kw.update(n_steps=n_steps)
         else:
-            outs = model.generate(text, tmask, spk, max_frames=int(1.5 * L + 20), cfg_scale=cfg_scale, generator=g)
+            kw.update(max_frames=int(1.5 * L + 20))
+        model.eval()
+        outs = model.generate(text, tmask, spk, **kw)
         wavs = []
         for o in outs:
             if len(o) < 2:
@@ -381,41 +463,102 @@ def score_items(items, split='pick', n_sent=99, allow_held=False):
     return sel if n_sent >= len(sel) else [sel[i * len(sel) // n_sent] for i in range(n_sent)]
 
 
-def score(model, synth, dev, n_sent, speaker, cfg_scale, out_dir, run, log, whisper='large-v3', split='pick', allow_held=False):
-    """Sentences of a Freya-TR-Eval split, faster-whisper large-v3 after the 8 kHz round trip, UTMOS."""
+def free_cuda(dev):
+    """Whisper (CTranslate2) allocates outside torch: give it the blocks torch only keeps for later."""
+    gc.collect()
+    if dev == 'cuda':
+        torch.cuda.empty_cache()
+
+
+class Judge:
+    """Whisper + UTMOS, loaded once per process. Whisper is on the GPU only inside `with judge.awake():`."""
+
+    def __init__(self, dev, whisper, log):
+        self.dev = dev
+        lab.preload_cuda_libs()
+        free_cuda(dev)
+        from faster_whisper import WhisperModel
+        self.asr = WhisperModel(whisper, device=dev, compute_type='float16' if dev == 'cuda' else 'int8')
+        try:
+            self.utmos = torch.hub.load('tarepan/SpeechMOS:v1.2.0', 'utmos22_strong', trust_repo=True).to(dev).eval()
+        except Exception as e:
+            log(f'UTMOS unavailable: {e!r}'[:200]); self.utmos = None
+        self.park()
+
+    def park(self):
+        if self.dev == 'cuda':
+            self.asr.model.unload_model(to_cpu=True)
+
+    @contextlib.contextmanager
+    def awake(self):
+        free_cuda(self.dev)
+        if self.dev == 'cuda':
+            self.asr.model.load_model()
+        try:
+            yield self
+        finally:
+            self.park()
+            free_cuda(self.dev)
+
+    def hear(self, w):
+        from scipy.signal import resample_poly
+        a16 = resample_poly(resample_poly(w, 1, 3), 2, 1).astype(np.float32)                      # 24k -> 8k -> 16k
+        return ' '.join(s.text for s in self.asr.transcribe(a16, language='tr', beam_size=5)[0])
+
+    @torch.no_grad()
+    def mos(self, w):
+        from scipy.signal import resample_poly
+        if self.utmos is None:
+            return float('nan')
+        return float(self.utmos(torch.tensor(resample_poly(w, 2, 3).astype(np.float32), device=self.dev)[None], 16000))
+
+
+def score(model, synth, judge, dev, n_sent, speaker, cfg_scale, out_dir, run, split='pick', allow_held=False, temp=None):
+    """Sentences of a Freya-TR-Eval split, faster-whisper after the 8 kHz round trip, UTMOS, pauses and characters per
+    second (the last two as in exp/bench.py: means over the clips; a silent clip has neither)."""
     from jiwer import wer, cer
-    from scipy.signal import resample_poly
+    from naturalness import pace
+    temp = default_temp(synth.kind) if temp is None else temp
     sel = score_items(bench.load_items(), split, n_sent, allow_held)
     items = [it for _, it in sel]
-    lab.preload_cuda_libs()
-    from faster_whisper import WhisperModel
-    judge = WhisperModel(whisper, device=dev, compute_type='float16' if dev == 'cuda' else 'int8')
-    try:
-        utmos = torch.hub.load('tarepan/SpeechMOS:v1.2.0', 'utmos22_strong', trust_repo=True).to(dev).eval()
-    except Exception as e:
-        log(f'UTMOS unavailable: {e!r}'[:200]); utmos = None
-    t0, wavs = time.time(), []
+    t0 = time.time()
     order = sorted(range(len(items)), key=lambda i: len(items[i]['text']))
     res = [None] * len(items)
     for j in range(0, len(order), 16):
         ids = order[j:j + 16]
-        for i, w in zip(ids, synth(model, [items[i]['text'] for i in ids], speaker, cfg_scale)):
+        for i, w in zip(ids, synth(model, [items[i]['text'] for i in ids], speaker, cfg_scale, temp=temp)):
             res[i] = w
     gen_s, audio_s = time.time() - t0, sum(len(w) for w in res) / SR
-    refs, hyps, mos = [], [], []
-    for it, w in zip(items, res):
-        a16 = resample_poly(resample_poly(w, 1, 3), 2, 1).astype(np.float32)
-        segs, _ = judge.transcribe(a16, language='tr', beam_size=5)
-        refs.append(lab.normalize_tr(it['text'])); hyps.append(lab.normalize_tr(' '.join(s.text for s in segs)) or '-')
-        if utmos is not None:
-            mos.append(float(utmos(torch.tensor(resample_poly(w, 2, 3).astype(np.float32), device=dev)[None], 16000)))
+    refs = [lab.normalize_tr(it['text']) for it in items]
+    with judge.awake():
+        hyps = [lab.normalize_tr(judge.hear(w)) or '-' for w in res]
+        mos = [judge.mos(w) for w in res]
+    paces = [pace(w, len(lab.norm_text(it['text']))) for it, w in zip(items, res)]
+    mean = lambda k: float(np.mean([p[k] for p in paces if p])) if any(paces) else float('nan')
     os.makedirs(f'{out_dir}/wav', exist_ok=True)
     for i in range(min(3, len(res))):
         lab.save_wav(f'{out_dir}/wav/{run}_score_{i}.wav', res[i])
-    return dict(wer=wer(refs, hyps), cer=cer(refs, hyps), utmos=float(np.mean(mos)) if mos else float('nan'),
-                split=split, n=len(items), idx=[i for i, _ in sel], cfg_scale=cfg_scale,
+    return dict(wer=wer(refs, hyps), cer=cer(refs, hyps), utmos=float(np.mean(mos)),
+                pauses=mean('pauses'), cps=mean('chars_per_s'),
+                split=split, n=len(items), idx=[i for i, _ in sel], cfg_scale=cfg_scale, temp=temp,
                 gen_rtf=gen_s / max(audio_s, 1e-6), mean_len_s=audio_s / len(items),
                 examples=[dict(ref=r, hyp=h) for r, h in list(zip(refs, hyps))[:5]])
+
+
+def results_table(res):
+    """results_v4.json -> Markdown, best WER first. val_flow and gap_flow are from the last eval."""
+    cols = ['run', 'params', 'WER', 'CER', 'UTMOS', 'pauses', 'cps', 'val_flow', 'gap_flow', 'RTF', 'train min']
+    num = lambda v, f: '-' if v is None else format(v, f)
+    rows = []
+    for name, r in res.items():
+        s = r.get('score') or {}
+        last = next((h for h in reversed(r['hist']) if 'val_loss' in h), {})
+        rows.append((s.get('wer', math.inf), [
+            name, f"{r['params'] / 1e6:.1f}M", num(s.get('wer'), '.1%'), num(s.get('cer'), '.1%'), num(s.get('utmos'), '.2f'),
+            num(s.get('pauses'), '.2f'), num(s.get('cps'), '.1f'), num(last.get('val_flow'), '.4f'), num(last.get('gap_flow'), '+.4f'),
+            num(s.get('gen_rtf'), '.3f'), f"{r['minutes']:.0f}"]))
+    lines = [cols, ['---'] * len(cols)] + [r for _, r in sorted(rows, key=lambda x: x[0])]
+    return '\n'.join('| ' + ' | '.join(x) + ' |' for x in lines)
 
 
 def load_run(path, dev='cpu'):
@@ -443,26 +586,38 @@ def train(a, log):
     if a.manifest:
         sources.append((f'manifest_{os.path.splitext(os.path.basename(a.manifest))[0]}', iter_manifest(a.manifest, a.speaker)))
     assert sources, 'give at least one of --alania / --wavdir / --manifest'
+    real, real_paths = real_sources(a, log)
     feat_kind = 'mel' if is_mel(kind) else 'mimi16'
     cache = os.path.join(a.cache, feat_kind + (f'_limit{a.limit}' if a.limit else ''))
-    paths = build_cache(sources, cache, kind, dev, leak_checker(not a.no_leak_check), a.max_seconds, a.limit, log)
-    clips = Clips(paths)
+    leak = leak_checker(not a.no_leak_check)
+    paths = build_cache(sources, cache, kind, dev, leak, a.max_seconds, a.limit, log)
+    if real:
+        real_paths = build_cache(real, cache, kind, dev, leak, a.max_seconds, a.limit, log) + real_paths
+    clips = Clips(paths, real_paths=real_paths)
     norm_t = (torch.zeros(1), torch.ones(1))
     stats = None
     if is_mel(kind):
         stats = mel_stats(clips)
         norm_t = (torch.tensor(stats['mean']), torch.tensor(stats['std']))
-    train_b = Batches(clips, clips.train_ids, int(a.batch_seconds * fps), a.seed)
-    val_b = Batches(clips, clips.val_ids, int(a.batch_seconds * fps), 0)
+    train_b = Batches(clips, clips.train_ids, int(a.batch_seconds * fps), a.seed, real_ids=clips.real_train_ids, real_frac=a.real_frac)
+    val_sets = {'val': Batches(clips, clips.val_ids, int(a.batch_seconds * fps), 0)}
+    if a.real_frac:
+        val_sets['val_real'] = Batches(clips, clips.real_val_ids, int(a.batch_seconds * fps), 0)
     hours = clips.lens[clips.train_ids].sum() / fps / 3600
     log(f'[{run}] data: {len(clips.train_ids)} train clips ({hours:.1f} h), {len(clips.val_ids)} val, '
         f'{len(train_b.batches)} batches/epoch')
+    if a.real_frac:
+        log(f'[{run}] real speech: {a.real_frac:.0%} of the audio, from {len(clips.real_train_ids)} clips '
+            f'({clips.lens[clips.real_train_ids].sum() / fps / 3600:.1f} h), {len(clips.real_val_ids)} val')
 
-    cfg = V.get_config(kind, a.preset, canon=a.canon, mhc_lanes=a.mhc_lanes, ctc_weight=a.ctc_weight, input_noise=a.input_noise)
+    cfg = V.get_config(kind, a.preset, canon=a.canon, mhc_lanes=a.mhc_lanes, ctc_weight=a.ctc_weight, input_noise=a.input_noise,
+                       backbone_text_drop=a.backbone_text_drop, flow_repeats=a.flow_repeats,
+                       **({} if a.cond_drop is None else dict(cond_drop=a.cond_drop)))
     model = V.MODELS[kind](cfg).to(dev)
     n_params = V.count_params(model)
     muon_g, adamw_g = V.get_muon_param_groups(model, a.lr, a.muon_lr, a.wd)
-    log(f'[{run}] opt {a.opt} canon {a.canon} mhc_lanes {a.mhc_lanes} ctc_weight {a.ctc_weight} input_noise {a.input_noise}')
+    log(f'[{run}] opt {a.opt} canon {a.canon} mhc_lanes {a.mhc_lanes} ctc_weight {a.ctc_weight} input_noise {a.input_noise} '
+        f'cond_drop {cfg.cond_drop} backbone_text_drop {a.backbone_text_drop} flow_repeats {a.flow_repeats}')
     log(f'[{run}] params {n_params / 1e6:.1f}M | {a.opt} {sum(p.numel() for p in muon_g[0]["params"]) / 1e6:.1f}M '
         f'({len(muon_g[0]["params"])} matrices), AdamW {sum(p.numel() for g in adamw_g for p in g["params"]) / 1e6:.1f}M')
     opts = V.build_optimizers(model, a.lr, a.muon_lr, a.wd, fused=dev == 'cuda', opt=a.opt)
@@ -471,11 +626,13 @@ def train(a, log):
     bf16 = dev == 'cuda' and torch.cuda.get_device_capability()[0] >= 8
     autocast = lambda: torch.autocast('cuda', dtype=torch.bfloat16, enabled=bf16) if dev == 'cuda' else contextlib.nullcontext()
 
-    ck, setup = f'{a.out}/{run}_resume.pt', dict(cfg=V.config_to_dict(cfg), opt=a.opt)
+    ck, setup = f'{a.out}/{run}_resume.pt', dict(cfg=V.config_to_dict(cfg), opt=a.opt, real_frac=a.real_frac)
+    def filled(s):                                          # a checkpoint from before a setting existed ran with its default
+        return {'real_frac': 0.0, **s, 'cfg': V.config_from_dict(s['cfg'])}
     start, hist, seen_s, minutes0 = 0, [], 0.0, 0.0
     if os.path.exists(ck):
         st = torch.load(ck, map_location=dev, weights_only=False)
-        if st.get('setup', setup) != setup:
+        if filled(st.get('setup', setup)) != filled(setup):
             raise SystemExit(f'{ck} was made with other settings ({st["setup"]}); use another --run name or delete it')
         model.load_state_dict(st['model']); ema.shadow = st['ema']
         for o, s in zip(opts, st['opts']):
@@ -488,16 +645,25 @@ def train(a, log):
     @torch.no_grad()
     def evaluate(n=20):
         parts = {}
-        g = torch.Generator(device=dev).manual_seed(1234)       # same noise every eval: comparable flow losses
         with ema.applied(model):
             model.eval()
-            for k, ids in enumerate(val_b.batches[:n]):
-                with autocast():
-                    out = run_model(model, kind, *collate(clips, ids, kind, norm_t, dev), generator=g)
-                for key, v in out.items():
-                    parts.setdefault(key, []).append(float(v.float().mean()))
+            for name, val_b in val_sets.items():
+                g = torch.Generator(device=dev).manual_seed(1234)   # same noise every eval: comparable flow losses
+                for ids in val_b.batches[:n]:
+                    with autocast():
+                        out = run_model(model, kind, *collate(clips, ids, kind, norm_t, dev), generator=g)
+                    for key, v in out.items():
+                        parts.setdefault(f'{name}_{key}', []).append(float(v.float().mean()))
             model.train()
-        return {f'val_{k}': float(np.mean(v)) for k, v in parts.items()}
+        return {k: float(np.mean(v)) for k, v in parts.items()}
+
+    def snapshot(step):
+        """pick25 with the EMA weights -> {pick25_wer, ...}."""
+        with ema.applied(model):
+            s = score(model, synth, judge, dev, 25, a.speaker, a.cfg_scale, a.out, f'{run}_step{step:05d}', 'pick25', temp=a.temp)
+        log(f"[{run}] pick25 at step {step}: WER {s['wer']:.1%} CER {s['cer']:.1%} UTMOS {s['utmos']:.2f} "
+            f"pauses {s['pauses']:.2f} cps {s['cps']:.1f}")
+        return {f'pick25_{k}': s[k] for k in ('wer', 'cer', 'utmos', 'pauses', 'cps')}
 
     def save_ckpt(step, t0):
         st = dict(setup=setup, model=model.state_dict(), ema=ema.shadow, opts=[o.state_dict() for o in opts], step=step, hist=hist,
@@ -505,7 +671,10 @@ def train(a, log):
                   epoch=train_b.epoch, ptr=train_b.ptr, torch_rng=torch.get_rng_state())
         torch.save(st, ck + '.part'); os.replace(ck + '.part', ck)
 
-    synth = None
+    synth = judge = None
+    if a.eval_wer_every:                                        # before the first step: a missing judge must not cost GPU time
+        with torch.random.fork_rng():
+            synth, judge = Synth(kind, norm_t, dev, a.vocoder), Judge(dev, a.whisper, log)
     t0, recent = time.time(), []
     model.train()
     for step in range(start, a.steps):
@@ -530,20 +699,30 @@ def train(a, log):
             mean = {k: np.mean([r[k] for r in recent]) for k in recent[-1]}
             log(f'[{run}] step {step + 1}/{a.steps} ' + ' '.join(f'{k} {v:.4f}' for k, v in mean.items()) +
                 f' gn {float(gn):.2f} lr x{f:.3f} | {(minutes0 * 60 + time.time() - t0) / 60:.1f} min | audio seen {seen_s / 3600:.1f} h')
+        snap = {}
+        if a.eval_wer_every and (step + 1) % a.eval_wer_every == 0:
+            t_snap = time.time()
+            snap = snapshot(step + 1)
+            t0 += time.time() - t_snap                          # `minutes` = training only
         if (step + 1) % a.eval_every == 0 or step + 1 == a.steps:
             e = evaluate()
-            e.update(step=step + 1, minutes=minutes0 + (time.time() - t0) / 60, audio_h=seen_s / 3600,
-                     train={k: float(np.mean([r[k] for r in recent])) for k in recent[-1]})
+            tr = {k: float(np.mean([r[k] for r in recent])) for k in recent[-1]}
+            before = [h['val_loss'] for h in hist if 'val_loss' in h]
+            k = 'flow' if 'flow' in tr else 'loss'
+            e.update({f'gap_{k}': round(e[f'val_{k}'] - tr[k], 4)}, delta_val=round(e['val_loss'] - before[-1], 4) if before else None)
+            e.update(snap, step=step + 1, minutes=minutes0 + (time.time() - t0) / 60, audio_h=seen_s / 3600, train=tr)
             hist.append(e)
             save_ckpt(step + 1, t0)
             log(f'[{run}] eval ' + json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in e.items()}))
             if a.samples:
                 synth = synth or Synth(kind, norm_t, dev, a.vocoder)
                 with ema.applied(model):
-                    wavs = synth(model, DEMO, a.speaker, a.cfg_scale)
+                    wavs = synth(model, DEMO, a.speaker, a.cfg_scale, temp=a.temp)
                 os.makedirs(f'{a.out}/wav', exist_ok=True)
                 for i, w in enumerate(wavs):
                     lab.save_wav(f'{a.out}/wav/{run}_step{step + 1:05d}_{i}.wav', w)
+        elif snap:
+            hist.append(dict(snap, step=step + 1, minutes=minutes0 + (time.time() - t0) / 60, audio_h=seen_s / 3600))
 
     with ema.applied(model):
         final = {k: v.to(torch.bfloat16) if v.is_floating_point() else v for k, v in model.state_dict().items()}
@@ -551,21 +730,19 @@ def train(a, log):
                f'{a.out}/{run}.pt.part')
     os.replace(f'{a.out}/{run}.pt.part', f'{a.out}/{run}.pt')
     result = dict(run=run, model=kind, preset=a.preset, **setup, params=n_params, train_hours=float(hours), steps=a.steps,
+                  batch_seconds=a.batch_seconds,
                   minutes=minutes0 + (time.time() - t0) / 60, hist=hist)
     if a.score:
-        import gc
         for o in opts:
             o.state.clear()
         del opts
-        gc.collect()
-        if dev == 'cuda':
-            torch.cuda.empty_cache()
-        synth = synth or Synth(kind, norm_t, dev, a.vocoder)
+        free_cuda(dev)
+        synth, judge = synth or Synth(kind, norm_t, dev, a.vocoder), judge or Judge(dev, a.whisper, log)
         with ema.applied(model):
-            result['score'] = score(model, synth, dev, a.score, a.speaker, a.cfg_scale, a.out, run, log, a.whisper,
-                                    a.split, a.allow_held)
+            result['score'] = score(model, synth, judge, dev, a.score, a.speaker, a.cfg_scale, a.out, run, a.split, a.allow_held, a.temp)
         s = result['score']
-        log(f"[{run}] score {s['split']} ({s['n']}) WER {s['wer']:.1%} CER {s['cer']:.1%} UTMOS {s['utmos']:.2f} RTF {s['gen_rtf']:.3f}")
+        log(f"[{run}] score {s['split']} ({s['n']}) WER {s['wer']:.1%} CER {s['cer']:.1%} UTMOS {s['utmos']:.2f} "
+            f"pauses {s['pauses']:.2f} cps {s['cps']:.1f} RTF {s['gen_rtf']:.3f}")
     res_path = f'{a.out}/results_v4.json'
     allres = json.load(open(res_path)) if os.path.exists(res_path) else {}
     allres[run] = result
@@ -582,6 +759,10 @@ def parse_args(argv=None):
     ap.add_argument('--run', help='run name (default <model>_<preset>)')
     ap.add_argument('--alania', type=int, nargs=2, metavar=('FIRST', 'END'))
     ap.add_argument('--wavdir'); ap.add_argument('--manifest')
+    ap.add_argument('--issai', type=float, default=0.0, metavar='HOURS', help='real speech: this many clean hours of the ISSAI corpus')
+    ap.add_argument('--issai_dir', help='real speech filtered earlier: wavs + metadata.jsonl, or feature shards')
+    ap.add_argument('--extra_wavdir', help='more real recordings, same layout as --wavdir')
+    ap.add_argument('--real_frac', '--extra_weight', type=float, default=None, help='share of real speech in the audio of an epoch (default 0.2)')
     ap.add_argument('--speaker', type=int, default=lab.MALE, help='speaker id for sources without one, and for scoring')
     ap.add_argument('--limit', type=int, default=0, help='clips per source (0 = all)')
     ap.add_argument('--max_seconds', type=float, default=16.0)
@@ -597,14 +778,20 @@ def parse_args(argv=None):
     ap.add_argument('--ema', type=float, default=0.999)
     ap.add_argument('--canon', action='store_true', help='Canon layers: a depthwise conv before self-attention and MLP')
     ap.add_argument('--mhc_lanes', type=int, default=1, help='residual lanes of the main trunk (1 = off, 4 = mHC)')
-    ap.add_argument('--ctc_weight', type=float, default=0.0, help='auxiliary character CTC loss (ar_flow, mmdit_flow)')
+    ap.add_argument('--ctc_weight', type=float, default=0.0, help='auxiliary character CTC loss (Mel models)')
+    ap.add_argument('--backbone_text_drop', type=float, default=0.0,
+                    help='ar_flow: hide the text from the backbone for this share of utterances; guidance becomes h(text) vs h(no text)')
+    ap.add_argument('--cond_drop', type=float, default=None, help="guidance dropout of the model's own condition (default 0.1)")
+    ap.add_argument('--flow_repeats', type=int, default=1, help='ar_flow: noise draws of the flow head per patch and step')
     ap.add_argument('--input_noise', type=float, default=0.0, help='ar_flow: noise on the teacher-forced Mel patches')
     ap.add_argument('--log_every', type=int, default=100); ap.add_argument('--eval_every', type=int, default=1000)
+    ap.add_argument('--eval_wer_every', type=int, default=0, help='speak and judge pick25 every N steps (0 = off)')
     ap.add_argument('--samples', action='store_true', help='write demo wavs at every eval')
     ap.add_argument('--score', type=int, default=0, help='sentences of --split to score at the end (0 = skip)')
     ap.add_argument('--split', default='pick', choices=bench.SPLITS, help='Freya-TR-Eval split for --score')
     ap.add_argument('--allow_held', action='store_true', help='final numbers only: allow --split held / full')
     ap.add_argument('--cfg_scale', type=float, default=2.0)
+    ap.add_argument('--temp', type=float, default=None, help='sampling temperature (default 0.7 for the Mel models, 0.8 for dual_ar_mimi16)')
     ap.add_argument('--whisper', default='large-v3', help='faster-whisper judge (lab.py uses large-v3)')
     ap.add_argument('--vocoder', default='auto', help='auto | vocos | vocos_lite | griffinlim')
     ap.add_argument('--no_leak_check', action='store_true', help='only for offline smoke runs')
@@ -618,12 +805,28 @@ def parse_args(argv=None):
     if a.mhc_lanes < 1:
         ap.error('--mhc_lanes must be at least 1')
     if a.ctc_weight and a.model == 'dual_ar_mimi16':
-        ap.error('--ctc_weight is for ar_flow and mmdit_flow')
-    if a.input_noise and a.model != 'ar_flow':
-        ap.error('--input_noise is for ar_flow')
+        ap.error('--ctc_weight is for the Mel models')
+    if a.model != 'ar_flow' and (a.input_noise or a.backbone_text_drop or a.flow_repeats != 1):
+        ap.error('--input_noise, --backbone_text_drop and --flow_repeats are for ar_flow')
+    if a.flow_repeats < 1:
+        ap.error('--flow_repeats must be at least 1')
+    if not (0 <= a.backbone_text_drop < 1 and 0 <= (a.cond_drop or 0) < 1):
+        ap.error('--backbone_text_drop and --cond_drop are shares in [0, 1)')
+    if a.cond_drop == 0 and not a.backbone_text_drop and a.cfg_scale != 1.0:
+        ap.error('without --cond_drop or --backbone_text_drop no unconditional model is trained: use --cfg_scale 1')
+    if a.eval_wer_every < 0:
+        ap.error('--eval_wer_every must be 0 or more')
+    has_real = bool(a.issai or a.issai_dir or a.extra_wavdir)
+    if a.real_frac is None:
+        a.real_frac = 0.2 if has_real else 0.0
+    if not 0 <= a.real_frac < 1 or bool(a.real_frac) != has_real:
+        ap.error('--real_frac is a share in (0, 1) and goes with --issai, --issai_dir or --extra_wavdir')
+    if a.temp is None:
+        a.temp = default_temp(a.model)
     a.out = a.out or default_out()
-    if a.wavdir:
-        a.wavdir = os.path.expanduser(a.wavdir)
+    for k in ('wavdir', 'issai_dir', 'extra_wavdir'):
+        if getattr(a, k):
+            setattr(a, k, os.path.expanduser(getattr(a, k)))
     return a
 
 

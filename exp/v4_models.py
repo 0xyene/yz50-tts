@@ -1,6 +1,6 @@
 """v4 text-to-speech architectures, from scratch, pure PyTorch. No pretrained TTS weights anywhere.
 
-Three models share one set of building blocks and one optimiser split:
+Four models share one set of building blocks and one optimiser split:
 
   ARFlowTTS      causal AR backbone over 4-frame log-Mel patches (93.75 Hz / 4 = 23.4 patches per second), cross-attending
                  to a bidirectional Conformer text encoder; a small AdaLN-Zero DiT turns each backbone state into a Mel
@@ -9,6 +9,9 @@ Three models share one set of building blocks and one optimiser split:
   MMDiTFlowTTS   non-autoregressive: text encoder + total/per-char duration predictor + a cross-attention AdaLN-Zero DiT
                  that fills in the whole Mel by flow matching, F5-TTS / Voicebox style masked-span infilling (the unmasked
                  prompt Mel is the voice prompt). No Mimi.
+  F5AlignedFlowTTS  MMDiTFlowTTS + the text laid out on the Mel timeline: every frame token also carries the encoder states
+                 of the characters at its position (predicted relative durations), so a frame that is still pure noise
+                 already knows where in the sentence it is.
   DualARMimi16   control: a frame-level causal trunk over 16 Mimi codebooks at 12.5 Hz with cross-attention to the
                  text encoder, plus a depth transformer over the 16 codes of a frame. Unlike lab.py's `best_frame` it
                  trains with text dropout (10%) and does real classifier-free guidance at sampling.
@@ -19,9 +22,11 @@ logit-normal time sampling, sway sampling, Euler / midpoint ODE solvers and clas
 Opt-in upgrades (ModelConfig; all off by default, and off = the same parameters and the same computation as before):
   canon=True     Canon1d, a zero-initialised depthwise convolution on the input of every self-attention and MLP
   mhc_lanes=N    N parallel residual lanes through the main trunk, mixed by doubly stochastic matrices (LaneMix)
-  ctc_weight=w   auxiliary character CTC loss on the trunk states (ARFlowTTS, MMDiTFlowTTS)
+  ctc_weight=w   auxiliary character CTC loss on the trunk states (all but DualARMimi16)
+  backbone_text_drop=p  ARFlowTTS: hide the text from the whole backbone for a share p of the utterances; guidance then
+                 compares h(text) with h(no text) instead of swapping the head's condition for a null vector
 Canon and mHC start as the exact identity: a fresh model computes the same function as the one without them.
-Prompt-consistency inference (`pci`, on by default) is a sampling option of MMDiTFlowTTS.generate, not a config field.
+Prompt-consistency inference (`pci`, on by default) is a sampling option of the two DiT models' generate, not a config field.
 
 Muon: every Linear that is a hidden matrix of a transformer/conformer block is built with `HiddenLinear`. Those, and only
 those, go to Muon (`get_muon_param_groups`). Embeddings, input/output projections, heads, AdaLN modulation, timestep MLPs,
@@ -55,7 +60,7 @@ class TextEncoderConfig:
 
 @dataclass
 class ModelConfig:
-    kind: str = 'ar_flow'                  # ar_flow | mmdit_flow | dual_ar_mimi16
+    kind: str = 'ar_flow'                  # ar_flow | mmdit_flow | f5_flow | dual_ar_mimi16
     text: TextEncoderConfig = field(default_factory=TextEncoderConfig)
     dim: int = 512                         # main trunk (AR backbone / DiT / temporal transformer)
     n_layers: int = 8
@@ -72,8 +77,8 @@ class ModelConfig:
     value_residual: bool = True
     qk_norm: bool = True
     mlp_ratio: float = 8 / 3               # SwiGLU hidden = ratio * dim (rounded to 64): same params as a 4x GELU MLP
-    cond_drop: float = 0.1                 # CFG dropout: c_t (ar_flow), text (mmdit_flow, dual_ar_mimi16)
-    prompt_drop: float = 0.3               # mmdit_flow: also hide the audio prompt
+    cond_drop: float = 0.1                 # CFG dropout: c_t (ar_flow), text (the other models)
+    prompt_drop: float = 0.3               # mmdit_flow, f5_flow: also hide the audio prompt
     sigma_min: float = 1e-5                # OT-CFM path width
     input_noise: float = 0.0               # ar_flow: Gaussian noise on teacher-forced patches (exposure bias)
     flow_repeats: int = 1                  # ar_flow: noise draws per backbone state per step (cheap: head only)
@@ -81,7 +86,8 @@ class ModelConfig:
     cb0_weight: float = 1.0                # dual_ar_mimi16: weight of Mimi's semantic codebook
     canon: bool = False                    # Canon1d before self-attention and MLP, in every block of the model
     mhc_lanes: int = 1                     # residual lanes of the main trunk (1 = plain residual stream)
-    ctc_weight: float = 0.0                # ar_flow, mmdit_flow: weight of the auxiliary character CTC loss
+    ctc_weight: float = 0.0                # all but dual_ar_mimi16: weight of the auxiliary character CTC loss
+    backbone_text_drop: float = 0.0        # ar_flow: share of utterances whose text the backbone never sees (text CFG)
 
 
 def config_to_dict(c: ModelConfig):
@@ -104,6 +110,9 @@ def get_config(kind, preset='small', **overrides):
         # 38.4M / 292.9M: DiT 6 x 512 | 12 x 1024
         ('mmdit_flow', 'small'): dict(text=t_small, dim=512, n_layers=6, n_heads=8),
         ('mmdit_flow', 'large'): dict(text=t_large, dim=1024, n_layers=12, n_heads=16),
+        # 38.5M / 293.5M: the same DiT, its input layer wider by the text dim
+        ('f5_flow', 'small'): dict(text=t_small, dim=512, n_layers=6, n_heads=8),
+        ('f5_flow', 'large'): dict(text=t_large, dim=1024, n_layers=12, n_heads=16),
         # 43.8M / 292.2M: 16 codebook embeddings + 16 heads are ~25M / ~50M of these
         ('dual_ar_mimi16', 'small'): dict(text=t_small, dim=384, n_layers=6, n_heads=6, head_dim=192, head_layers=3, head_heads=3),
         ('dual_ar_mimi16', 'large'): dict(text=t_large, dim=1024, n_layers=12, n_heads=16, head_dim=512, head_layers=4, head_heads=8),
@@ -607,6 +616,10 @@ class ARFlowTTS(nn.Module):
     [+ character CTC head on the backbone states, training only].
 
     Mel inputs are normalised log-Mel (B, T, n_mels) at 93.75 Hz; T is padded up to a multiple of `patch`.
+
+    Two kinds of guidance. cond_drop trains the flow head without its condition c_t: that unconditional velocity knows
+    only the previous patch. backbone_text_drop trains the whole backbone without the text: the unconditional state still
+    knows the speaker and all the audio so far, so what guidance amplifies is the text alone.
     """
 
     def __init__(self, c: ModelConfig):
@@ -652,7 +665,10 @@ class ARFlowTTS(nn.Module):
         """Returns dict(loss, flow, stop[, ctc]). mel (B, T, n_mels) normalised; mel_mask (B, T) bool; speaker (B,) ids."""
         c, P, M = self.c, self.c.patch, self.c.n_mels
         B = text.shape[0]
-        H, H_mask = self.text_enc(text, text_mask)
+        text_drop = None
+        if c.backbone_text_drop > 0:                                    # per utterance; off = no extra random draw
+            text_drop = torch.rand(B, device=text.device, generator=generator) < c.backbone_text_drop
+        H, H_mask = self.text_enc(text, text_mask, drop=text_drop)
         X, fmask = self.patchify(mel, mel_mask)                        # (B, n, P*M), (B, n, P)
         n = X.shape[1]
         pmask = fmask.any(-1)                                           # patches with at least one real frame
@@ -686,27 +702,38 @@ class ARFlowTTS(nn.Module):
         w = fm[..., None].to(v.dtype)                                   # padded frames of the last patch don't count
         flow_loss = (((v.float() - u.float()) ** 2) * w).sum() / (w.sum() * M).clamp(min=1)
         out = dict(loss=flow_loss + stop_loss, flow=flow_loss.detach(), stop=stop_loss.detach())
-        if self.ctc_head is not None:
-            ctc = char_ctc_loss(self.ctc_head(h), pmask.sum(1), text, text_mask.sum(1))
+        if self.ctc_head is not None:                                   # not on text-dropped rows: they must stay text-free
+            tlen = text_mask.sum(1) if text_drop is None else text_mask.sum(1) * ~text_drop
+            ctc = char_ctc_loss(self.ctc_head(h), pmask.sum(1), text, tlen)
             out.update(loss=out['loss'] + c.ctc_weight * ctc, ctc=ctc.detach())
         return out
 
     # ---- sampling
     @torch.no_grad()
     def generate(self, text, text_mask, speaker, prompt_mel=None, max_patches=400, n_steps=10, cfg_scale=2.0,
-                 solver='midpoint', sway=-1.0, stop_threshold=0.5, temperature=1.0, min_patches=2, generator=None):
+                 solver='midpoint', sway=-1.0, stop_threshold=0.5, temperature=1.0, min_patches=2, generator=None,
+                 text_cfg=None):
         """text: prompt text + target text when cloning. prompt_mel: (B or 1, Tp, n_mels) normalised Mel prefix,
-        Tp a multiple of `patch`. Returns a list of (T_i, n_mels) normalised Mel tensors (generated part only)."""
+        Tp a multiple of `patch`. Returns a list of (T_i, n_mels) normalised Mel tensors (generated part only).
+
+        text_cfg: where the unconditional velocity comes from when cfg_scale != 1. True: a second backbone stream that
+        gets the same audio but no text, as rows B..2B of one batch with their own KV caches. False: the head's null
+        vector. None: True for a model trained with backbone_text_drop. The stop head only reads the stream with text."""
         c, P, M = self.c, self.c.patch, self.c.n_mels
         B, dev = text.shape[0], text.device
+        two = cfg_scale != 1.0 and (c.backbone_text_drop > 0 if text_cfg is None else text_cfg)
         H, H_mask = self.text_enc(text, text_mask)
+        if two:
+            Hu, Hu_mask = self.text_enc(text, text_mask, drop=torch.ones(B, dtype=torch.bool, device=dev))
+            H, H_mask, speaker = torch.cat([H, Hu]), torch.cat([H_mask, Hu_mask]), torch.cat([speaker, speaker])
+        both = lambda x: torch.cat([x, x]) if two else x                # the audio is the same in both streams
         caches = self.backbone.new_caches()
         pm = torch.zeros(B, 0, P * M, device=dev)
         if prompt_mel is not None:
             Pp = prompt_mel.shape[1] // P
             pm = prompt_mel[:, :Pp * P].reshape(prompt_mel.shape[0], Pp, P * M).expand(B, -1, -1)
         prev = pm[:, -1] if pm.shape[1] else torch.zeros(B, P * M, device=dev)
-        x = self.embed_inputs(pm, bos=True)                           # BOS + prompt patches, one cached pass
+        x = self.embed_inputs(both(pm), bos=True)                     # BOS + prompt patches, one cached pass
         h = self.backbone_states(x, H, H_mask, speaker, caches, 0)[:, -1]
         pos = x.shape[1]
         out, done = [], torch.zeros(B, dtype=torch.bool, device=dev)
@@ -717,18 +744,18 @@ class ARFlowTTS(nn.Module):
                 pv = prev.view(B, P, M)
                 if not guided:
                     return self.head(xt, t, h, pv), None
-                v = self.head(torch.cat([xt, xt]), torch.cat([t, t]), torch.cat([h, null]), torch.cat([pv, pv]))
+                v = self.head(torch.cat([xt, xt]), torch.cat([t, t]), h if two else torch.cat([h, null]), torch.cat([pv, pv]))
                 return v[:B], v[B:]
             x0 = temperature * torch.randn(B, P, M, device=dev, generator=generator)
             patch = self.fm.solve(velocity, x0, n_steps, solver, sway, cfg_scale).reshape(B, P * M)
             out.append(patch)
-            stop = torch.sigmoid(self.stop(h).squeeze(-1)) > stop_threshold
+            stop = torch.sigmoid(self.stop(h[:B]).squeeze(-1)) > stop_threshold
             newly = stop & ~done & (i + 1 >= min_patches)
             n_out = torch.where(newly, torch.full_like(n_out, i + 1), n_out)
             done = done | newly
             if bool(done.all()):
                 break
-            h = self.backbone_states(self.embed_inputs(patch[:, None]), H, H_mask, speaker, caches, pos)[:, -1]
+            h = self.backbone_states(self.embed_inputs(both(patch)[:, None]), H, H_mask, speaker, caches, pos)[:, -1]
             pos += 1
             prev = patch
         mel = torch.stack(out, 1).view(B, -1, M)
@@ -766,13 +793,14 @@ class MMDiTFlowTTS(nn.Module):
     one. At inference the condition is the prompt Mel followed by zeros, so the prompt carries the voice (in-context
     cloning). CFG: with probability cond_drop both text and prompt are hidden; with prompt_drop the prompt alone.
     """
+    frame_text_input = False                                 # F5AlignedFlowTTS: frame tokens also carry aligned text
 
     def __init__(self, c: ModelConfig):
         super().__init__()
         self.c, d = c, c.dim
         self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual, c.canon)
         self.dur = DurationPredictor(c.text.dim)
-        self.inp = nn.Linear(2 * c.n_mels + 1, d)
+        self.inp = nn.Linear(2 * c.n_mels + 1 + (c.text.dim if self.frame_text_input else 0), d)
         self.spk = nn.Embedding(c.n_speakers, d)
         self.t_emb = TimestepMLP(d)
         self.rope = Rotary(d // c.n_heads, c.max_len)
@@ -784,14 +812,20 @@ class MMDiTFlowTTS(nn.Module):
         self.fm = FlowMatching(c.sigma_min)
         init_weights(self, c.n_layers)
 
-    def dit_states(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker):
-        """keep_mask (B, T) bool: frames where cond_mel is real. Returns DiT hidden states and the conditioning vector."""
-        h = self.inp(torch.cat([x_t, cond_mel, keep_mask[..., None].to(x_t.dtype)], -1))
+    def frame_text(self, H, dur, text_mask, mel_mask, drop=None):
+        """Text on the Mel timeline (B, T, text dim) for the frame tokens. None: this model has only cross-attention."""
+        return None
+
+    def dit_states(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, txt=None):
+        """keep_mask (B, T) bool: frames where cond_mel is real. txt: the output of frame_text. Returns DiT hidden states
+        and the conditioning vector."""
+        parts = [x_t, cond_mel, keep_mask[..., None].to(x_t.dtype)]
+        h = self.inp(torch.cat(parts if txt is None else parts + [txt.to(x_t.dtype)], -1))
         cond = self.t_emb(t).to(h.dtype) + self.spk(speaker)
         return self.dit(h, rope=self.rope, key_mask=mel_mask, ctx=H, ctx_mask=H_mask, cond=cond), cond
 
-    def velocity(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker):
-        return self.final(*self.dit_states(x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker))
+    def velocity(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, txt=None):
+        return self.final(*self.dit_states(x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker, txt))
 
     @staticmethod
     def span_mask(mel_mask, generator=None, lo=0.7, hi=1.0):
@@ -818,13 +852,13 @@ class MMDiTFlowTTS(nn.Module):
         cond_mel = mel * keep[..., None].to(mel.dtype)
         t = self.fm.sample_t(B, mel.device, generator)
         xt, u = self.fm.path(mel, t, generator=generator)
-        h, cond = self.dit_states(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker)
+        d = self.dur(H[:, 1:], text_mask.to(H.dtype))        # from the full text: text dropout only hides it from the DiT
+        txt = self.frame_text(H, d if durations is None else durations, text_mask, mel_mask, drop_all)
+        h, cond = self.dit_states(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker, txt)
         v = self.final(h, cond)
         w = span[..., None].to(v.dtype)
         flow_loss = (((v.float() - u.float()) ** 2) * w).sum() / (w.sum() * c.n_mels).clamp(min=1)
 
-        # duration from the full text (text dropout only hides it from the DiT)
-        d = self.dur(H[:, 1:], text_mask.to(H.dtype))
         if durations is not None:
             dur_loss = (((torch.log1p(d) - torch.log1p(durations.float())) ** 2) * text_mask).sum() / text_mask.sum()
         else:
@@ -857,14 +891,18 @@ class MMDiTFlowTTS(nn.Module):
         if Tp:
             cond_mel[:, :Tp], keep[:, :Tp] = prompt_mel.expand(B, -1, -1), True
         H, H_mask = self.text_enc(text, text_mask)
-        Hu, Hu_mask = self.text_enc(text, text_mask, drop=torch.ones(B, dtype=torch.bool, device=dev))
+        hide = torch.ones(B, dtype=torch.bool, device=dev)
+        Hu, Hu_mask = self.text_enc(text, text_mask, drop=hide)
+        d = self.dur(H[:, 1:], text_mask.to(H.dtype))
+        txt, txt_u = (self.frame_text(H, d, text_mask, mel_mask, drop) for drop in (None, hide))
 
         def velocity(xt, t, guided):
             if not guided:
-                return self.velocity(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker), None
+                return self.velocity(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker, txt), None
             v = self.velocity(torch.cat([xt, xt]), torch.cat([cond_mel, torch.zeros_like(cond_mel)]),
                               torch.cat([keep, torch.zeros_like(keep)]), torch.cat([t, t]), torch.cat([H, Hu]),
-                              torch.cat([H_mask, Hu_mask]), torch.cat([mel_mask, mel_mask]), torch.cat([speaker, speaker]))
+                              torch.cat([H_mask, Hu_mask]), torch.cat([mel_mask, mel_mask]), torch.cat([speaker, speaker]),
+                              None if txt is None else torch.cat([txt, txt_u]))
             return v[:B], v[B:]
 
         x0 = temperature * torch.randn(B, T, M, device=dev, generator=generator)
@@ -872,7 +910,51 @@ class MMDiTFlowTTS(nn.Module):
         return [mel[b, Tp:int(total_frames[b])] for b in range(B)]
 
 
-# ==================================================================== model 3: Mimi-16 dual AR (control)
+# ==================================================================== model 3: the same DiT with text aligned to the frames
+def align_text(h, dur, text_mask, mel_mask, width=0.5):
+    """Spread character states h (B, L, D) over the Mel frames by their relative durations dur (B, L) -> (B, T, D).
+
+    The durations are scaled to add up to the clip's length, which puts the centre of every character on the timeline; a
+    frame gets a softmax over the squared distances to the centres (Gaussian upsampling). All characters of a clip share
+    one Gaussian width, `width` x the mean duration: with that the expected character index can only grow from frame to
+    frame, whatever the durations are. Differentiable, so the flow loss can move the borders between characters.
+    Positions are computed in fp32 (bf16 cannot tell frame 1001 from 1002). Frames after the clip's end are zero.
+    """
+    dur = dur.float() * text_mask
+    T = mel_mask.sum(1, keepdim=True).float()
+    w = dur * T / dur.sum(1, keepdim=True).clamp(min=1e-6)
+    centre = w.cumsum(1) - 0.5 * w                                                   # (B, L), in frames
+    sigma = (width * T / text_mask.sum(1, keepdim=True).clamp(min=1)).clamp(min=1e-6)
+    t = torch.arange(mel_mask.shape[1], device=h.device, dtype=torch.float32) + 0.5
+    logits = -0.5 * ((t[None, :, None] - centre[:, None]) / sigma[..., None]) ** 2   # (B, T, L)
+    a = logits.masked_fill(~text_mask[:, None], -1e9).softmax(-1)                    # finite: a clip without text gives 0, not NaN
+    return (a.to(h.dtype) @ h) * mel_mask[..., None].to(h.dtype)
+
+
+class F5AlignedFlowTTS(MMDiTFlowTTS):
+    """MMDiTFlowTTS whose frame tokens also hold the text at that point of the timeline: [x_t ; condition ; keep bit ; text].
+
+    With cross-attention alone, a frame that is still pure noise has to guess where in the sentence it is, and at sampling
+    the DiT skipped and repeated words. F5-TTS puts the characters on the frame grid (padded with filler tokens); here the
+    encoder states are spread by the duration predictor's relative durations (align_text), in training and in sampling
+    alike. The predictor learns from the clip's total length and, through the alignment, from the flow loss. If an aligner
+    supplies `durations`, training aligns with those. Cross-attention stays for the fine detail.
+    CFG: with the text dropped, every frame gets the learned `null_text_frame`.
+    """
+    frame_text_input = True
+
+    def __init__(self, c: ModelConfig):
+        super().__init__(c)
+        self.null_text_frame = nn.Parameter(torch.zeros(1, 1, c.text.dim))
+
+    def frame_text(self, H, dur, text_mask, mel_mask, drop=None):
+        txt = align_text(H[:, 1:], dur, text_mask, mel_mask)
+        if drop is None:
+            return txt
+        return torch.where(drop[:, None, None], self.null_text_frame.to(txt.dtype), txt)
+
+
+# ==================================================================== model 4: Mimi-16 dual AR (control)
 class DualARMimi16(nn.Module):
     """Frame-level causal trunk (12.5 Hz, 16 summed codebook embeddings, cross-attention to text) + depth transformer
     over the 16 codes of the next frame. Codebook 0's head has one extra class: end of speech (id MIMI_CODES).
@@ -883,7 +965,7 @@ class DualARMimi16(nn.Module):
     def __init__(self, c: ModelConfig):
         super().__init__()
         if c.ctc_weight:
-            raise ValueError('ctc_weight is for ar_flow and mmdit_flow; dual_ar_mimi16 has no CTC head')
+            raise ValueError('ctc_weight is for the Mel models; dual_ar_mimi16 has no CTC head')
         self.c, d, K, dd = c, c.dim, c.n_codebooks, c.head_dim
         self.EOS, self.BOS = MIMI_CODES, MIMI_CODES + 1
         self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual, c.canon)
@@ -1017,7 +1099,7 @@ class DualARMimi16(nn.Module):
 
 
 # ==================================================================== factory + optimiser split
-MODELS = {'ar_flow': ARFlowTTS, 'mmdit_flow': MMDiTFlowTTS, 'dual_ar_mimi16': DualARMimi16}
+MODELS = {'ar_flow': ARFlowTTS, 'mmdit_flow': MMDiTFlowTTS, 'f5_flow': F5AlignedFlowTTS, 'dual_ar_mimi16': DualARMimi16}
 
 
 def build_model(kind, preset='small', **overrides):
