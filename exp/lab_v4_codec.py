@@ -184,19 +184,41 @@ def build_cache(sources, cache, kind, dev, leak, max_seconds, limit, log):
 
 
 class Clips:
-    """All cached clips in memory (features as one array + offsets), split into train / val by a hash of the text."""
+    """All cached clips indexed cleanly with disk-backed memmap (so 71h-2000h of Mel fits in <300 MB RAM)."""
 
     def __init__(self, paths, val_mod=100, max_val=300):
-        feats, lens, texts, spk = [], [], [], []
+        lens, texts, spk = [], [], []
+        feat_dim, feat_dtype = None, None
         for p in paths:
-            d = np.load(p)
-            feats.append(d['feat']); lens.append(d['lens']); spk.append(d['speaker'])
-            to = np.concatenate([[0], np.cumsum(d['text_lens'])])
-            texts += [d['text'][to[i]:to[i + 1]] for i in range(len(d['text_lens']))]
-        self.feat = np.concatenate(feats)
+            with np.load(p) as d:
+                lens.append(d['lens']); spk.append(d['speaker'])
+                to = np.concatenate([[0], np.cumsum(d['text_lens'])])
+                t = d['text']
+                texts += [t[to[i]:to[i + 1]] for i in range(len(d['text_lens']))]
+                if feat_dim is None:
+                    f0 = d['feat']
+                    feat_dim, feat_dtype = f0.shape[1:], f0.dtype
         self.lens = np.concatenate(lens).astype(np.int64)
         self.offs = np.concatenate([[0], np.cumsum(self.lens)[:-1]])
         self.text, self.speaker = texts, np.concatenate(spk).astype(np.int64)
+        total = int(self.lens.sum())
+        key = zlib.crc32('|'.join(f'{os.path.abspath(p)}:{os.path.getsize(p)}' for p in paths).encode()) & 0xffffffff
+        mmap_path = os.path.join(os.path.dirname(os.path.abspath(paths[0])), f'.feat_{key:08x}.mmap')
+        shape = (total,) + tuple(feat_dim)
+        need_bytes = total * int(np.prod(feat_dim)) * np.dtype(feat_dtype).itemsize
+        if not (os.path.exists(mmap_path) and os.path.getsize(mmap_path) == need_bytes):
+            part = mmap_path + '.part'
+            mm = np.memmap(part, dtype=feat_dtype, mode='w+', shape=shape)
+            pos = 0
+            for p in paths:
+                with np.load(p) as d:
+                    f = d['feat']
+                    mm[pos:pos + len(f)] = f
+                    pos += len(f)
+            mm.flush()
+            del mm
+            os.replace(part, mmap_path)
+        self.feat = np.memmap(mmap_path, dtype=feat_dtype, mode='r', shape=shape)
         h = np.array([zlib.crc32(t.tobytes()) % val_mod for t in texts])
         val = np.where(h == 0)[0][:max_val]
         if len(val) == 0:                                      # tiny caches: still hold something out
@@ -205,7 +227,7 @@ class Clips:
         self.train_ids, self.val_ids = np.where(~mask)[0], np.where(mask)[0]
 
     def feature(self, i):
-        return self.feat[self.offs[i]:self.offs[i] + self.lens[i]]
+        return np.array(self.feat[self.offs[i]:self.offs[i] + self.lens[i]], copy=True)
 
 
 def mel_stats(clips, n=2000):
