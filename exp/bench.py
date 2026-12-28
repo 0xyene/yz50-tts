@@ -7,6 +7,7 @@
 # Splits: pick = every 5th sentence (99), the only ones to tune on; pick25 = every 20th (a subset of pick).
 # held (the other 396) and full (all 495) are for final numbers only and need --allow_held.
 # Two word error rates: wer_legacy uses lab.normalize_tr, like every number in RESULTS.md; wer reads 10.000 as "on bin".
+# --me_raw FOLDER (real recordings of the voice, wav) adds timbre_z: 11-band spectrum against them, about 1 = like the speaker (exp/timbre.py).
 # Every sentence has its own random seed on CPU, so a result does not depend on --workers and settings can be compared in pairs.
 import os, sys, re, json, time, argparse, subprocess
 import importlib.util
@@ -162,7 +163,11 @@ class Judge:
         if s.dev == 'cuda': lab.preload_cuda_libs()
         s.asr = WhisperModel(a.whisper, device=s.dev, compute_type='float16' if s.dev == 'cuda' else 'int8', cpu_threads=os.cpu_count() or 4)
         s.utmos = load_utmos(s.dev, a.utmos)
-        s.ref = None
+        s.ref = s.timbre = None
+        if a.me_raw:
+            import timbre
+            s.timbre = timbre.load_reference(a.me_raw)
+            if s.timbre is None: raise SystemExit(f'--me_raw {a.me_raw}: no .wav files')
         if a.me_read and os.path.exists(a.me_read):
             import torch.nn.functional as F
             from transformers import AutoFeatureExtractor, WavLMForXVector, MimiModel
@@ -193,7 +198,7 @@ class Judge:
         if s.utmos is None: return None
         with torch.no_grad(): return float(s.utmos(torch.tensor(resample_poly(w, 2, 3).astype(np.float32), device=s.dev)[None], 16000))
     def rows(s, sel, spoken, seed):
-        import lab, jiwer
+        import lab, jiwer, timbre
         from naturalness import prosody
         sims = (s.embed([x[2] for x in spoken]) @ s.ref).tolist() if s.ref is not None else [None] * len(sel)
         out = []
@@ -203,9 +208,10 @@ class Judge:
             rl, hl = lab.normalize_tr(it['text']), lab.normalize_tr(heard) or '-'
             e, nw, ops = word_errors(ref, hyp); el, nl, _ = word_errors(rl, hl)
             p = prosody(w, len(lab.norm_text(it['text'])))
+            tz = timbre.timbre_z(w, lab.SR, s.timbre) if s.timbre is not None else None
             out.append(dict(idx=i, seed=seed, text=it['text'], heard=heard, ref=ref, hyp=hyp, ref_legacy=rl, hyp_legacy=hl,
                             word_err=e, words=nw, word_err_legacy=el, words_legacy=nl, errors=ops, cer=float(jiwer.cer(ref, hyp)), sim=sim, utmos=s.mos(w),
-                            frames=n, no_eos=n >= int(15 * lab.FRAME_RATE) - 1, gen_s=sec, wav_s=len(w) / lab.SR, **{k: p.get(k) for k in PROSODY}))
+                            frames=n, no_eos=n >= int(15 * lab.FRAME_RATE) - 1, gen_s=sec, wav_s=len(w) / lab.SR, timbre=tz, **{k: p.get(k) for k in PROSODY}))
         return out
 
 # ---------------------------------------------------------------- summary
@@ -216,7 +222,10 @@ def summarize(rows):
         return float(np.mean(v)) if v else None
     col = lambda k: [r[k] for r in rows]
     speech = sum(r['frames'] for r in rows) / lab.FRAME_RATE
-    return dict(n=len(rows), wer=float(jiwer.wer(col('ref'), col('hyp'))), wer_legacy=float(jiwer.wer(col('ref_legacy'), col('hyp_legacy'))),
+    tz = [r['timbre'] for r in rows if r.get('timbre')]
+    if tz:
+        import timbre; tz = timbre.average(tz)
+    return dict(tz or {}, n=len(rows), wer=float(jiwer.wer(col('ref'), col('hyp'))), wer_legacy=float(jiwer.wer(col('ref_legacy'), col('hyp_legacy'))),
                 cer=float(jiwer.cer(col('ref'), col('hyp'))), cer_legacy=float(jiwer.cer(col('ref_legacy'), col('hyp_legacy'))),
                 word_err=sum(col('word_err')), words=sum(col('words')), sim=mean('sim'), utmos=mean('utmos'), **{k: mean(k) for k in PROSODY},
                 chars_per_s_pooled=sum(len(r['text']) for r in rows) / max(1e-6, sum(col('wav_s'))),      # voice_lab's definition (whole clip, all sentences together)
@@ -232,9 +241,10 @@ def wer_delta(rows, base, n=10000):
 
 def table(res):
     cols = ['wer', 'wer_legacy', 'cer', 'sim', 'utmos', 'pauses', 'chars_per_s', 'pitch_sd_st', 'pitch_move_st', 'voiced', 'no_eos', 'gen_rtf']
+    if any('timbre_z' in r['summary'] for r in res.values()): cols.append('timbre_z')
     f = lambda k, v: '-' if v is None else f'{v:.2%}' if k in ('wer', 'wer_legacy', 'cer') else str(v) if isinstance(v, int) else f'{v:.3f}'
     lines = ['| config | ' + ' | '.join(cols) + ' |', '|' + ' --- |' * (len(cols) + 1)]
-    return '\n'.join(lines + [f'| {n} | ' + ' | '.join(f(k, r['summary'][k]) for k in cols) + ' |' for n, r in res.items()])
+    return '\n'.join(lines + [f'| {n} | ' + ' | '.join(f(k, r['summary'].get(k)) for k in cols) + ' |' for n, r in res.items()])
 
 def save_json(path, d):
     json.dump(d, open(path + '.part', 'w', encoding='utf-8'), ensure_ascii=False, indent=1); os.replace(path + '.part', path)
@@ -254,6 +264,7 @@ def parse_args(argv=None):
     ap.add_argument('--workers', type=int, default=4); ap.add_argument('--fast', action='store_true', help='8-bit blocks + generate_fast (CPU)')
     ap.add_argument('--whisper', help='default: large-v3 on CUDA, large-v3-turbo on CPU')
     ap.add_argument('--me_read', help='train_read.npz of the real readings, for sim')
+    ap.add_argument('--me_raw', help='folder of real recordings of the voice (wav), for timbre_z')
     ap.add_argument('--utmos', choices=('auto', 'off', 'download'), default='auto')
     ap.add_argument('--offline', action='store_true', help='never ask the Hugging Face hub, cached files only')
     ap.add_argument('--save_wav', help='folder for the generated clips')

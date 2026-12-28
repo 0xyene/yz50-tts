@@ -774,9 +774,9 @@ class Scorer:
                     gen_rtf=gen_s / max(audio_s, 1e-6), mean_len_s=audio_s / len(codes),
                     examples=[dict(ref=r, hyp=h) for r, h in list(zip(refs, hyps))[:5]])
 
-def save_wav(path, a):
+def save_wav(path, a, sr=SR):
     with wave.open(path, 'wb') as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
         w.writeframes((np.clip(a, -1, 1) * 32767).astype(np.int16).tobytes())
 
 # ---------------------------------------------------------------- main
