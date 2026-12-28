@@ -553,6 +553,13 @@ def train(a, log):
     result = dict(run=run, model=kind, preset=a.preset, **setup, params=n_params, train_hours=float(hours), steps=a.steps,
                   minutes=minutes0 + (time.time() - t0) / 60, hist=hist)
     if a.score:
+        import gc
+        for o in opts:
+            o.state.clear()
+        del opts
+        gc.collect()
+        if dev == 'cuda':
+            torch.cuda.empty_cache()
         synth = synth or Synth(kind, norm_t, dev, a.vocoder)
         with ema.applied(model):
             result['score'] = score(model, synth, dev, a.score, a.speaker, a.cfg_scale, a.out, run, log, a.whisper,
