@@ -824,17 +824,18 @@ class TestLab(unittest.TestCase):
         # the command lines of exp/run_v4_stage1.sh through the real parser (nothing is run)
         sh = read('exp/run_v4_stage1.sh').replace('\\\n', ' ')
         env = dict(re.findall(r'^([A-Z_0-9]+)=\$\{\1:?-(.*)\}$', sh, re.M), AR=re.search(r'^AR="(.*)"$', sh, re.M).group(1),
-                   EVAL_EVERY='200', EVAL_WER_EVERY='400', OUT='/o', CACHE='/c')
-        self.assertEqual((env['STEPS'], env['BATCH_SECONDS'], env['ISSAI_HOURS']), ('1600', '320', '30'))
+                   EVAL_EVERY='500', EVAL_WER_EVERY='1000', SAVE_EVERY='1000', OUT='/o', CACHE='/c')
+        self.assertEqual((env['STEPS'], env['BATCH_SECONDS'], env['ISSAI_HOURS']), ('4000', '320', '30'))
         self.assertIn('EVAL_EVERY=${EVAL_EVERY:-$(part 8)}', sh)
         self.assertIn('EVAL_WER_EVERY=${EVAL_WER_EVERY:-$(part 4)}', sh)
+        self.assertIn('SAVE_EVERY=${SAVE_EVERY:-$(part 4)}', sh)
         flags = lambda text: shlex.split(re.sub(r'\$(\w+)', lambda m: env[m.group(1)], text))
         common = flags(re.search(r'--opt "\$opt" (.*) "\$@"', sh).group(1))
         got = {}
         for name, model, opt, extra in re.findall(r'^\s*(\w+)\)\s+train \$x (\w+) (\w+)(.*?);;', sh, re.M):
             a = L4.parse_args(['--run', name, '--model', model, '--opt', opt] + common + flags(extra))
-            self.assertEqual((a.preset, a.steps, a.batch_seconds, a.alania, a.split, a.score, a.allow_held, a.eval_every, a.eval_wer_every),
-                             ('small', 1600, 320.0, [1, 21], 'pick', 99, False, 200, 400))
+            self.assertEqual((a.preset, a.steps, a.batch_seconds, a.alania, a.split, a.score, a.allow_held, a.eval_every, a.eval_wer_every, a.save_every),
+                             ('small', 4000, 320.0, [1, 21], 'pick', 99, False, 500, 1000, 1000))
             self.assertEqual(a.input_noise, 0.05 if model == 'ar_flow' else 0.0)
             got[name] = (a.model, a.opt, a.canon, a.mhc_lanes, a.ctc_weight, a.backbone_text_drop, a.cond_drop, a.flow_repeats, a.issai, a.real_frac)
         off = (0.0, None, 1, 0.0, 0.0)
