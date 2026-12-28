@@ -1,7 +1,8 @@
 """v4 bake-off: train and score ARFlowTTS / MMDiTFlowTTS / DualARMimi16 (exp/v4_models.py) under one budget.
 
   # Colab A100, 15-minute small-preset ablation on 20 Alania shards (~71 h), results to Drive when it is mounted:
-  python exp/lab_v4_codec.py --model ar_flow --preset small --alania 1 21 --steps 6000 --score 100
+  # (exp/run_v4_bakeoff.sh runs the whole bake-off)
+  python exp/lab_v4_codec.py --model ar_flow --preset small --alania 1 21 --steps 6000 --opt normuon --score 99
   # CPU smoke run on a few local recordings:
   python exp/lab_v4_codec.py --model mmdit_flow --preset tiny --wavdir ~/yz50-tts-runs/nat/me_raw --limit 48 \
       --steps 20 --device cpu --out /tmp/v4_smoke
@@ -15,10 +16,13 @@ charactr/vocos-mel-24khz, so `pip install vocos` voices it directly), normalised
 cache; dual_ar_mimi16 gets 16 Mimi codebooks at 12.5 Hz. Every clip whose text matches a Freya-TR-Eval sentence or one
 of the held-out readings (same sentence or a shared 5-word run) is dropped at extraction (pipeline.core.LeakCheck).
 
-Training: Muon on hidden matrices + AdamW on the rest (v4_models.build_optimizers), WSD learning rate (linear warmup,
-flat, 1-sqrt cooldown over the last --decay_frac), weight EMA used for every eval, sample and the final checkpoint,
-bf16 autocast on GPU, length-bucketed batches capped by --batch_seconds of audio. Checkpoints are atomic and the run
-resumes from <out>/<run>_resume.pt after a lost session.
+Training: Muon or NorMuon (--opt) on hidden matrices + AdamW on the rest (v4_models.build_optimizers), WSD learning rate
+(linear warmup, flat, 1-sqrt cooldown over the last --decay_frac), weight EMA used for every eval, sample and the final
+checkpoint, bf16 autocast on GPU, length-bucketed batches capped by --batch_seconds of audio. Checkpoints are atomic and
+the run resumes from <out>/<run>_resume.pt after a lost session, if the model and optimiser settings are still the same.
+
+Scoring: --score N sentences of --split, with the splits of exp/bench.py. pick (every 5th sentence, 99) and pick25 are for
+comparing models; held and full contain the 396 held-out sentences, are for final numbers only and need --allow_held.
 """
 import os
 import sys
@@ -36,6 +40,7 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
+import bench                                                  # noqa: E402  Freya-TR-Eval splits and the held-out guard
 import lab                                                    # noqa: E402  text normalisation + ids, Freya protocol
 import v4_models as V                                         # noqa: E402
 from mel_vocoder import MelSpec, Vocoder, SR, MEL_FPS         # noqa: E402
@@ -345,14 +350,19 @@ class Synth:
         return wavs
 
 
-def score(model, synth, dev, n_sent, speaker, cfg_scale, out_dir, run, log, whisper='large-v3'):
-    """Freya-TR-Eval sentences (lab.py's selection), faster-whisper large-v3 after the 8 kHz round trip, UTMOS."""
-    from huggingface_hub import hf_hub_download
+def score_items(items, split='pick', n_sent=99, allow_held=False):
+    """[(index in the file, item)] of a bench.py split; fewer than the split holds = evenly spread inside that split.
+    held and full raise PermissionError without allow_held."""
+    sel = bench.select(items, split, allow_held)
+    return sel if n_sent >= len(sel) else [sel[i * len(sel) // n_sent] for i in range(n_sent)]
+
+
+def score(model, synth, dev, n_sent, speaker, cfg_scale, out_dir, run, log, whisper='large-v3', split='pick', allow_held=False):
+    """Sentences of a Freya-TR-Eval split, faster-whisper large-v3 after the 8 kHz round trip, UTMOS."""
     from jiwer import wer, cer
     from scipy.signal import resample_poly
-    items = [json.loads(l) for l in open(hf_hub_download('freyavoice/freya-tr-eval', 'freya_tr_eval.jsonl',
-                                                         repo_type='dataset'), encoding='utf-8')]
-    items = items[2::max(1, len(items) // n_sent)][:n_sent]
+    sel = score_items(bench.load_items(), split, n_sent, allow_held)
+    items = [it for _, it in sel]
     lab.preload_cuda_libs()
     from faster_whisper import WhisperModel
     judge = WhisperModel(whisper, device=dev, compute_type='float16' if dev == 'cuda' else 'int8')
@@ -376,10 +386,11 @@ def score(model, synth, dev, n_sent, speaker, cfg_scale, out_dir, run, log, whis
         if utmos is not None:
             mos.append(float(utmos(torch.tensor(resample_poly(w, 2, 3).astype(np.float32), device=dev)[None], 16000)))
     os.makedirs(f'{out_dir}/wav', exist_ok=True)
-    for i in range(3):
+    for i in range(min(3, len(res))):
         lab.save_wav(f'{out_dir}/wav/{run}_score_{i}.wav', res[i])
     return dict(wer=wer(refs, hyps), cer=cer(refs, hyps), utmos=float(np.mean(mos)) if mos else float('nan'),
-                n=len(items), cfg_scale=cfg_scale, gen_rtf=gen_s / max(audio_s, 1e-6), mean_len_s=audio_s / len(items),
+                split=split, n=len(items), idx=[i for i, _ in sel], cfg_scale=cfg_scale,
+                gen_rtf=gen_s / max(audio_s, 1e-6), mean_len_s=audio_s / len(items),
                 examples=[dict(ref=r, hyp=h) for r, h in list(zip(refs, hyps))[:5]])
 
 
@@ -423,28 +434,31 @@ def train(a, log):
     log(f'[{run}] data: {len(clips.train_ids)} train clips ({hours:.1f} h), {len(clips.val_ids)} val, '
         f'{len(train_b.batches)} batches/epoch')
 
-    cfg = V.get_config(kind, a.preset)
+    cfg = V.get_config(kind, a.preset, canon=a.canon, mhc_lanes=a.mhc_lanes, ctc_weight=a.ctc_weight, input_noise=a.input_noise)
     model = V.MODELS[kind](cfg).to(dev)
     n_params = V.count_params(model)
     muon_g, adamw_g = V.get_muon_param_groups(model, a.lr, a.muon_lr, a.wd)
-    log(f'[{run}] params {n_params / 1e6:.1f}M | Muon {sum(p.numel() for p in muon_g[0]["params"]) / 1e6:.1f}M '
+    log(f'[{run}] opt {a.opt} canon {a.canon} mhc_lanes {a.mhc_lanes} ctc_weight {a.ctc_weight} input_noise {a.input_noise}')
+    log(f'[{run}] params {n_params / 1e6:.1f}M | {a.opt} {sum(p.numel() for p in muon_g[0]["params"]) / 1e6:.1f}M '
         f'({len(muon_g[0]["params"])} matrices), AdamW {sum(p.numel() for g in adamw_g for p in g["params"]) / 1e6:.1f}M')
-    opts = V.build_optimizers(model, a.lr, a.muon_lr, a.wd, fused=dev == 'cuda')
+    opts = V.build_optimizers(model, a.lr, a.muon_lr, a.wd, fused=dev == 'cuda', opt=a.opt)
     base_lr = [[g['lr'] for g in o.param_groups] for o in opts]
     ema = EMA(model, a.ema)
     bf16 = dev == 'cuda' and torch.cuda.get_device_capability()[0] >= 8
     autocast = lambda: torch.autocast('cuda', dtype=torch.bfloat16, enabled=bf16) if dev == 'cuda' else contextlib.nullcontext()
 
-    ck = f'{a.out}/{run}_resume.pt'
+    ck, setup = f'{a.out}/{run}_resume.pt', dict(cfg=V.config_to_dict(cfg), opt=a.opt)
     start, hist, seen_s, minutes0 = 0, [], 0.0, 0.0
     if os.path.exists(ck):
         st = torch.load(ck, map_location=dev, weights_only=False)
+        if st.get('setup', setup) != setup:
+            raise SystemExit(f'{ck} was made with other settings ({st["setup"]}); use another --run name or delete it')
         model.load_state_dict(st['model']); ema.shadow = st['ema']
         for o, s in zip(opts, st['opts']):
             o.load_state_dict(s)
         start, hist, seen_s, minutes0 = st['step'], st['hist'], st['seen_s'], st['minutes']
         train_b.rng.bit_generator.state = st['rng']; train_b.epoch = st['epoch']; train_b.plan(); train_b.ptr = st['ptr']
-        torch.set_rng_state(st['torch_rng'])
+        torch.set_rng_state(st['torch_rng'].cpu())              # map_location moved it to the GPU
         log(f'[{run}] resumed at step {start}')
 
     @torch.no_grad()
@@ -462,7 +476,7 @@ def train(a, log):
         return {f'val_{k}': float(np.mean(v)) for k, v in parts.items()}
 
     def save_ckpt(step, t0):
-        st = dict(model=model.state_dict(), ema=ema.shadow, opts=[o.state_dict() for o in opts], step=step, hist=hist,
+        st = dict(setup=setup, model=model.state_dict(), ema=ema.shadow, opts=[o.state_dict() for o in opts], step=step, hist=hist,
                   seen_s=seen_s, minutes=minutes0 + (time.time() - t0) / 60, rng=train_b.rng.bit_generator.state,
                   epoch=train_b.epoch, ptr=train_b.ptr, torch_rng=torch.get_rng_state())
         torch.save(st, ck + '.part'); os.replace(ck + '.part', ck)
@@ -510,15 +524,17 @@ def train(a, log):
     with ema.applied(model):
         final = {k: v.to(torch.bfloat16) if v.is_floating_point() else v for k, v in model.state_dict().items()}
     torch.save(dict(model=final, cfg=V.config_to_dict(cfg), kind=kind, preset=a.preset, mel_norm=stats, args=vars(a)),
-               f'{a.out}/{run}.pt')
-    result = dict(run=run, model=kind, preset=a.preset, params=n_params, train_hours=float(hours), steps=a.steps,
+               f'{a.out}/{run}.pt.part')
+    os.replace(f'{a.out}/{run}.pt.part', f'{a.out}/{run}.pt')
+    result = dict(run=run, model=kind, preset=a.preset, **setup, params=n_params, train_hours=float(hours), steps=a.steps,
                   minutes=minutes0 + (time.time() - t0) / 60, hist=hist)
     if a.score:
         synth = synth or Synth(kind, norm_t, dev, a.vocoder)
         with ema.applied(model):
-            result['score'] = score(model, synth, dev, a.score, a.speaker, a.cfg_scale, a.out, run, log, a.whisper)
+            result['score'] = score(model, synth, dev, a.score, a.speaker, a.cfg_scale, a.out, run, log, a.whisper,
+                                    a.split, a.allow_held)
         s = result['score']
-        log(f"[{run}] score WER {s['wer']:.1%} CER {s['cer']:.1%} UTMOS {s['utmos']:.2f} RTF {s['gen_rtf']:.3f}")
+        log(f"[{run}] score {s['split']} ({s['n']}) WER {s['wer']:.1%} CER {s['cer']:.1%} UTMOS {s['utmos']:.2f} RTF {s['gen_rtf']:.3f}")
     res_path = f'{a.out}/results_v4.json'
     allres = json.load(open(res_path)) if os.path.exists(res_path) else {}
     allres[run] = result
@@ -528,7 +544,7 @@ def train(a, log):
     return model, result
 
 
-def main(argv=None):
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--model', required=True, choices=list(V.MODELS))
     ap.add_argument('--preset', default='small', choices=['tiny', 'small', 'large'])
@@ -543,13 +559,20 @@ def main(argv=None):
     ap.add_argument('--steps', type=int, default=6000)
     ap.add_argument('--batch_seconds', type=float, default=320.0, help='audio per batch, padding included')
     ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--muon_lr', type=float, default=0.02)
+    ap.add_argument('--opt', default='muon', choices=list(V.HIDDEN_OPTS), help='optimiser of the hidden matrices')
     ap.add_argument('--wd', type=float, default=0.1); ap.add_argument('--clip', type=float, default=1.0)
     ap.add_argument('--warmup', type=int, default=300)
     ap.add_argument('--decay_frac', type=float, default=0.2); ap.add_argument('--min_lr_frac', type=float, default=0.0)
     ap.add_argument('--ema', type=float, default=0.999)
+    ap.add_argument('--canon', action='store_true', help='Canon layers: a depthwise conv before self-attention and MLP')
+    ap.add_argument('--mhc_lanes', type=int, default=1, help='residual lanes of the main trunk (1 = off, 4 = mHC)')
+    ap.add_argument('--ctc_weight', type=float, default=0.0, help='auxiliary character CTC loss (ar_flow, mmdit_flow)')
+    ap.add_argument('--input_noise', type=float, default=0.0, help='ar_flow: noise on the teacher-forced Mel patches')
     ap.add_argument('--log_every', type=int, default=100); ap.add_argument('--eval_every', type=int, default=1000)
     ap.add_argument('--samples', action='store_true', help='write demo wavs at every eval')
-    ap.add_argument('--score', type=int, default=0, help='Freya-TR-Eval sentences to score at the end (0 = skip)')
+    ap.add_argument('--score', type=int, default=0, help='sentences of --split to score at the end (0 = skip)')
+    ap.add_argument('--split', default='pick', choices=bench.SPLITS, help='Freya-TR-Eval split for --score')
+    ap.add_argument('--allow_held', action='store_true', help='final numbers only: allow --split held / full')
     ap.add_argument('--cfg_scale', type=float, default=2.0)
     ap.add_argument('--whisper', default='large-v3', help='faster-whisper judge (lab.py uses large-v3)')
     ap.add_argument('--vocoder', default='auto', help='auto | vocos | vocos_lite | griffinlim')
@@ -557,9 +580,24 @@ def main(argv=None):
     ap.add_argument('--seed', type=int, default=1337)
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     a = ap.parse_args(argv)
+    try:
+        bench.check_split(a.split, a.allow_held)
+    except PermissionError as e:
+        ap.error(str(e))
+    if a.mhc_lanes < 1:
+        ap.error('--mhc_lanes must be at least 1')
+    if a.ctc_weight and a.model == 'dual_ar_mimi16':
+        ap.error('--ctc_weight is for ar_flow and mmdit_flow')
+    if a.input_noise and a.model != 'ar_flow':
+        ap.error('--input_noise is for ar_flow')
     a.out = a.out or default_out()
     if a.wavdir:
         a.wavdir = os.path.expanduser(a.wavdir)
+    return a
+
+
+def main(argv=None):
+    a = parse_args(argv)
     if a.device == 'cuda':
         torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
     os.makedirs(a.out, exist_ok=True)

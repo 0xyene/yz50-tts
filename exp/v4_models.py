@@ -16,9 +16,17 @@ Three models share one set of building blocks and one optimiser split:
 Building blocks: RMSNorm, RoPE, QK-norm, SwiGLU, value residual (ResFormer), cross-attention, AdaLN-Zero, OT-CFM with
 logit-normal time sampling, sway sampling, Euler / midpoint ODE solvers and classifier-free guidance.
 
+Opt-in upgrades (ModelConfig; all off by default, and off = the same parameters and the same computation as before):
+  canon=True     Canon1d, a zero-initialised depthwise convolution on the input of every self-attention and MLP
+  mhc_lanes=N    N parallel residual lanes through the main trunk, mixed by doubly stochastic matrices (LaneMix)
+  ctc_weight=w   auxiliary character CTC loss on the trunk states (ARFlowTTS, MMDiTFlowTTS)
+Canon and mHC start as the exact identity: a fresh model computes the same function as the one without them.
+Prompt-consistency inference (`pci`, on by default) is a sampling option of MMDiTFlowTTS.generate, not a config field.
+
 Muon: every Linear that is a hidden matrix of a transformer/conformer block is built with `HiddenLinear`. Those, and only
 those, go to Muon (`get_muon_param_groups`). Embeddings, input/output projections, heads, AdaLN modulation, timestep MLPs,
-convolutions, norms, biases and scalar gates go to AdamW.
+convolutions, norms, biases, lane-mixing parameters and scalar gates go to AdamW. NorMuon is a drop-in for Muon
+(`build_optimizers(..., opt='normuon')`).
 
 Presets: `small` (~35-45M, 15-minute A100 ablations), `large` (~250-300M, final pretrain), `tiny` (unit tests only).
 """
@@ -71,6 +79,9 @@ class ModelConfig:
     flow_repeats: int = 1                  # ar_flow: noise draws per backbone state per step (cheap: head only)
     stop_pos_weight: float = 10.0          # ar_flow: BCE weight on the one positive "last patch" label
     cb0_weight: float = 1.0                # dual_ar_mimi16: weight of Mimi's semantic codebook
+    canon: bool = False                    # Canon1d before self-attention and MLP, in every block of the model
+    mhc_lanes: int = 1                     # residual lanes of the main trunk (1 = plain residual stream)
+    ctc_weight: float = 0.0                # ar_flow, mmdit_flow: weight of the auxiliary character CTC loss
 
 
 def config_to_dict(c: ModelConfig):
@@ -240,8 +251,40 @@ class ConvModule(nn.Module):
         return self.pw_out(F.silu(x))
 
 
+class Canon1d(nn.Module):
+    """Canon layer (Allen-Zhu): x + depthwise conv(x), so neighbouring tokens mix before a sublayer sees them.
+
+    Weights and bias start at zero, so adding it changes nothing until it is trained. Causal: a token sees itself and
+    the kernel - 1 tokens before it; for step-by-step decoding, cache[key] holds those last kernel - 1 inputs. Otherwise
+    the window is centred, with an even kernel rounded up to the next odd one, and padding is zeroed first.
+    """
+
+    def __init__(self, dim, kernel=4, causal=True):
+        super().__init__()
+        assert kernel >= 2, 'a Canon layer needs at least one neighbour'
+        self.causal = causal
+        self.kernel = kernel if causal else kernel | 1
+        self.conv = nn.Conv1d(dim, dim, self.kernel, groups=dim)
+        nn.init.zeros_(self.conv.weight); nn.init.zeros_(self.conv.bias)
+
+    def forward(self, x, mask=None, cache=None, key='canon'):
+        h = x if mask is None else x * mask[..., None].to(x.dtype)
+        n = self.kernel - 1
+        if self.causal:
+            past = cache[key] if cache is not None and key in cache else h.new_zeros(h.shape[0], n, h.shape[2])
+            h = torch.cat([past, h], 1)
+            if cache is not None:
+                cache[key] = h[:, -n:]
+        else:
+            assert cache is None, 'only a causal Canon layer can decode step by step'
+            h = F.pad(h, (0, 0, n // 2, n // 2))
+        return x + self.conv(h.transpose(1, 2)).transpose(1, 2)
+
+
 class Block(nn.Module):
     """Pre-norm transformer block: self-attention [+ conv] [+ cross-attention] + SwiGLU.
+
+    `canon`: None, 'causal' or 'centered' puts a Canon1d on the (normalised) input of self-attention and of the MLP.
 
     With `adaln_dim`, the self-attention and MLP sublayers get AdaLN-Zero modulation from a conditioning vector
     (shift, scale, gate each; zero-initialised, so the block starts as the identity). The conditioning can be
@@ -249,8 +292,9 @@ class Block(nn.Module):
     """
 
     def __init__(self, dim, n_heads, *, ctx_dim=None, conv_kernel=0, adaln_dim=None, qk_norm=True,
-                 value_residual=False, mlp_ratio=8 / 3):
+                 value_residual=False, mlp_ratio=8 / 3, canon=None):
         super().__init__()
+        assert canon in (None, 'causal', 'centered'), canon
         affine = adaln_dim is None
         self.norm_attn = nn.RMSNorm(dim, elementwise_affine=affine)
         self.attn = SelfAttention(dim, n_heads, qk_norm, value_residual)
@@ -260,6 +304,8 @@ class Block(nn.Module):
         self.cross = CrossAttention(dim, ctx_dim, n_heads, qk_norm) if ctx_dim else None
         self.norm_mlp = nn.RMSNorm(dim, elementwise_affine=affine)
         self.mlp = SwiGLU(dim, mlp_ratio)
+        self.canon_a = Canon1d(dim, causal=canon == 'causal') if canon else None
+        self.canon_m = Canon1d(dim, causal=canon == 'causal') if canon else None
         self.adaln = None
         if adaln_dim is not None:
             self.adaln = zero_linear(adaln_dim, 6 * dim)               # conditioning projection: AdamW, not Muon
@@ -274,32 +320,97 @@ class Block(nn.Module):
         else:
             sh1 = sc1 = sh2 = sc2 = 0.0
             g1 = g2 = 1.0
-        h, v_raw = self.attn(self.norm_attn(x) * (1 + sc1) + sh1, rope, pos, causal, key_mask,
+        h = self.norm_attn(x) * (1 + sc1) + sh1
+        if self.canon_a is not None:
+            assert self.canon_a.causal == causal, 'Canon layers and self-attention must agree on causality'
+            h = self.canon_a(h, key_mask, cache, 'canon_a')
+        h, v_raw = self.attn(h, rope, pos, causal, key_mask,
                              None if cache is None else cache.setdefault('self', {}), v_first)
         x = x + g1 * h
         if self.conv is not None:
             x = x + self.conv(self.norm_conv(x), key_mask)
         if self.cross is not None:
             x = x + self.cross(self.norm_cross(x), ctx, ctx_mask, None if cache is None else cache.setdefault('cross', {}))
-        x = x + g2 * self.mlp(self.norm_mlp(x) * (1 + sc2) + sh2)
+        h = self.norm_mlp(x) * (1 + sc2) + sh2
+        if self.canon_m is not None:
+            h = self.canon_m(h, key_mask, cache, 'canon_m')
+        x = x + g2 * self.mlp(h)
         return x, v_raw
 
 
-class Stack(nn.Module):
-    """A list of Blocks threading the value-residual source (layer 1's values) and per-layer caches."""
+def sinkhorn_knopp(M, iters=10):
+    """exp(M) scaled to a doubly stochastic matrix (non-negative, rows and columns sum to 1), in log space.
 
-    def __init__(self, n_layers, dim, n_heads, **block_kw):
+    Close to the identity the iteration converges slowly: after 10 rounds the rows of a trained M can still be a few
+    percent off. The closed-form rounding of Altschuler et al. 2017 removes that rest: shrink the rows above 1, then give
+    the missing mass back as a rank-one term. It is a constant for the backward pass.
+    """
+    for _ in range(iters):
+        M = M - M.logsumexp(-1, keepdim=True)
+        M = M - M.logsumexp(-2, keepdim=True)
+    P = M.exp()
+    with torch.no_grad():
+        shrink = (1 / P.sum(-1, keepdim=True)).clamp(max=1)
+        Q = P * shrink
+        rows, cols = (1 - Q.sum(-1)).clamp(min=0), (1 - Q.sum(-2)).clamp(min=0)
+        rest = torch.outer(rows, cols) / rows.sum().clamp(min=1e-12)
+    return P * shrink + rest
+
+
+class LaneMix(nn.Module):
+    """Manifold-constrained hyper-connection around one block: N residual lanes (B, T, N, D) instead of one stream.
+
+      read    x_in  = sum_i softmax(h_pre)_i lane_i
+      write   lanes = H lanes + h_post * delta,   H = sinkhorn_knopp(M_res), so mixing never grows the signal
+
+    All lanes are copies at the start, so at initialisation (rows of H sum to 1, h_post = 1) this is exactly the plain
+    residual stream. h_pre must then not be uniform: every lane would get the same gradient and stay a copy for good.
+    It starts favouring lane layer % N instead.
+    Two corners never get a real gradient, by construction: M_res and h_pre of the first block (its lanes are still
+    copies) and M_res of the last (the exit averages the lanes, and a doubly stochastic H keeps the average).
+    """
+
+    def __init__(self, n, layer):
         super().__init__()
+        self.M_res = nn.Parameter(4.0 * torch.eye(n))
+        self.h_pre = nn.Parameter(2.0 * torch.eye(n)[layer % n])
+        self.h_post = nn.Parameter(torch.ones(n))
+
+    def read(self, lanes):
+        return (lanes * self.h_pre.softmax(0)[:, None]).sum(2)
+
+    def write(self, lanes, delta):
+        with torch.autocast(lanes.device.type, enabled=False):       # bf16 would round the whole residual state every block
+            mixed = torch.einsum('ij,btjd->btid', sinkhorn_knopp(self.M_res).to(lanes.dtype), lanes)
+        return mixed + self.h_post[None, None, :, None] * delta[:, :, None, :]
+
+
+class Stack(nn.Module):
+    """A list of Blocks threading the value-residual source (layer 1's values) and per-layer caches.
+
+    With mhc_lanes = N > 1 the input is copied to N residual lanes, each block reads a mix of them and writes its update
+    to all of them (LaneMix), and the output is their average.
+    """
+
+    def __init__(self, n_layers, dim, n_heads, mhc_lanes=1, **block_kw):
+        super().__init__()
+        assert mhc_lanes >= 1, mhc_lanes
         vr = block_kw.pop('value_residual', False)
         self.blocks = nn.ModuleList([Block(dim, n_heads, value_residual=vr and i > 0, **block_kw) for i in range(n_layers)])
+        self.n_lanes = mhc_lanes
+        self.lanes = nn.ModuleList([LaneMix(mhc_lanes, i) for i in range(n_layers)]) if mhc_lanes > 1 else None
 
     def forward(self, x, caches=None, **kw):
         v_first = None
+        if self.lanes is not None:                                     # (B, T, D) -> (B, T, N, D), at least fp32
+            x = x.to(torch.promote_types(x.dtype, torch.float32))[:, :, None].expand(-1, -1, self.n_lanes, -1)
         for i, blk in enumerate(self.blocks):
-            x, v = blk(x, cache=None if caches is None else caches[i], v_first=v_first, **kw)
+            x_in = x if self.lanes is None else self.lanes[i].read(x)
+            y, v = blk(x_in, cache=None if caches is None else caches[i], v_first=v_first, **kw)
+            x = y if self.lanes is None else self.lanes[i].write(x, y - x_in)
             if i == 0:
                 v_first = v
-        return x
+        return x if self.lanes is None else x.mean(2)
 
     def new_caches(self):
         return [dict() for _ in self.blocks]
@@ -347,13 +458,13 @@ class TextEncoder(nn.Module):
     decoder's cross-attention sees only that token, so no attention row is ever fully masked.
     """
 
-    def __init__(self, c: TextEncoderConfig, max_len, qk_norm=True, value_residual=True):
+    def __init__(self, c: TextEncoderConfig, max_len, qk_norm=True, value_residual=True, canon=False):
         super().__init__()
         self.emb = nn.Embedding(c.vocab, c.dim, padding_idx=0)
         self.null = nn.Parameter(torch.zeros(1, 1, c.dim))
         self.rope = Rotary(c.dim // c.n_heads, max_len)
         self.stack = Stack(c.n_layers, c.dim, c.n_heads, conv_kernel=c.conv_kernel, qk_norm=qk_norm,
-                           value_residual=value_residual)
+                           value_residual=value_residual, canon='centered' if canon else None)
         self.norm = nn.RMSNorm(c.dim)
 
     def forward(self, text, text_mask, drop=None):
@@ -390,6 +501,18 @@ def lengths_to_mask(lengths, T):
     return torch.arange(T, device=lengths.device)[None] < lengths[:, None]
 
 
+def char_ctc_loss(logits, in_len, text, text_len):
+    """CTC between per-frame character logits (B, T, V) and the text ids (B, L); id 0 (padding) is the blank.
+    Clips that CTC cannot align are left out: empty text, or fewer frames than characters plus the blanks that repeated
+    letters need. With none left the loss is a zero that still backpropagates."""
+    repeats = ((text[:, 1:] == text[:, :-1]) & lengths_to_mask(text_len - 1, text.shape[1] - 1)).sum(1)
+    ok = (text_len > 0) & (in_len >= text_len + repeats)
+    logits = logits[ok].float()
+    if not bool(ok.any()):
+        return logits.sum()
+    return F.ctc_loss(logits.log_softmax(-1).transpose(0, 1), text[ok], in_len[ok], text_len[ok], blank=0, zero_infinity=True)
+
+
 # ==================================================================== flow matching (OT-CFM)
 class FlowMatching:
     """Optimal-transport conditional flow matching (Lipman et al. 2023, minibatch-free OT path).
@@ -398,6 +521,8 @@ class FlowMatching:
     Training times are logit-normal (SD3): t = sigmoid(N(0, 1)), which spends the steps where the task is hardest.
     Sampling: Euler or midpoint over a sway-warped grid (F5-TTS: t' = t + s (cos(pi t / 2) - 1 + t), s < 0 puts more
     steps near t = 0) with classifier-free guidance v = v_u + w (v_c - v_u).
+    Prompt-consistency inference: the first Tp frames are known (the prompt), so their path is known too. `solve` puts
+    them back on it before every velocity call; integrated freely they drift, since training has no loss on them.
     """
 
     def __init__(self, sigma_min=1e-5):
@@ -421,12 +546,15 @@ class FlowMatching:
             t = t + sway * (torch.cos(math.pi / 2 * t) - 1 + t)
         return t
 
-    @staticmethod
-    def solve(velocity, x0, n_steps=10, solver='midpoint', sway=-1.0, cfg_scale=1.0):
-        """velocity(x, t (B,), guided: bool) -> (v_cond, v_uncond or None). Integrates t: 0 -> 1."""
-        grid = FlowMatching.time_grid(n_steps, sway, x0.device)
+    def solve(self, velocity, x0, n_steps=10, solver='midpoint', sway=-1.0, cfg_scale=1.0, prompt=None):
+        """velocity(x, t (B,), guided: bool) -> (v_cond, v_uncond or None). Integrates t: 0 -> 1.
+        prompt (B, Tp, D): data that x[:, :Tp] must reach; it is pinned to its exact path and returned unchanged."""
+        grid = self.time_grid(n_steps, sway, x0.device)
+        Tp = 0 if prompt is None else prompt.shape[1]
 
         def v(x, t):
+            if Tp:
+                x = torch.cat([(1 - (1 - self.sigma_min) * t) * x0[:, :Tp] + t * prompt, x[:, Tp:]], 1)
             tb = torch.full((x.shape[0],), float(t), device=x.device)
             vc, vu = velocity(x, tb, cfg_scale != 1.0)
             return vc if vu is None else vu + cfg_scale * (vc - vu)
@@ -441,7 +569,7 @@ class FlowMatching:
                 x = x + dt * v(x + 0.5 * dt * v(x, t0), t0 + 0.5 * dt)
             else:
                 raise ValueError(solver)
-        return x
+        return torch.cat([prompt, x[:, Tp:]], 1) if Tp else x
 
 
 # ==================================================================== model 1: AR backbone + local flow-matching head
@@ -463,7 +591,7 @@ class LocalFlowHead(nn.Module):
         self.c_proj = nn.Linear(c.dim, d)
         self.null_c = nn.Parameter(torch.zeros(1, c.dim))
         self.stack = Stack(c.head_layers, d, c.head_heads, adaln_dim=d, qk_norm=c.qk_norm,
-                           value_residual=c.value_residual, mlp_ratio=c.mlp_ratio)
+                           value_residual=c.value_residual, mlp_ratio=c.mlp_ratio, canon='centered' if c.canon else None)
         self.final = FinalLayer(d, d, c.n_mels)
 
     def forward(self, x_t, t, c, prev):
@@ -475,7 +603,8 @@ class LocalFlowHead(nn.Module):
 
 
 class ARFlowTTS(nn.Module):
-    """Text encoder -> causal patch backbone (self-attn + cross-attn to text) -> local flow head + stop head.
+    """Text encoder -> causal patch backbone (self-attn + cross-attn to text) -> local flow head + stop head
+    [+ character CTC head on the backbone states, training only].
 
     Mel inputs are normalised log-Mel (B, T, n_mels) at 93.75 Hz; T is padded up to a multiple of `patch`.
     """
@@ -483,15 +612,17 @@ class ARFlowTTS(nn.Module):
     def __init__(self, c: ModelConfig):
         super().__init__()
         self.c, P, d = c, c.patch, c.dim
-        self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual)
+        self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual, c.canon)
         self.spk = nn.Embedding(c.n_speakers, d)
         self.patch_in = nn.Linear(P * c.n_mels, d)
         self.bos = nn.Parameter(torch.zeros(1, 1, d))
         self.rope = Rotary(d // c.n_heads, c.max_len)
         self.backbone = Stack(c.n_layers, d, c.n_heads, ctx_dim=c.text.dim, qk_norm=c.qk_norm,
-                              value_residual=c.value_residual, mlp_ratio=c.mlp_ratio)
+                              value_residual=c.value_residual, mlp_ratio=c.mlp_ratio, mhc_lanes=c.mhc_lanes,
+                              canon='causal' if c.canon else None)
         self.norm = nn.RMSNorm(d)
         self.stop = nn.Linear(d, 1)
+        self.ctc_head = nn.Linear(d, c.text.vocab) if c.ctc_weight > 0 else None
         self.head = LocalFlowHead(c)
         self.fm = FlowMatching(c.sigma_min)
         init_weights(self, c.n_layers)
@@ -518,14 +649,16 @@ class ARFlowTTS(nn.Module):
 
     # ---- training
     def forward(self, text, text_mask, mel, mel_mask, speaker, generator=None):
-        """Returns dict(loss, flow, stop). mel (B, T, n_mels) normalised; mel_mask (B, T) bool; speaker (B,) ids."""
+        """Returns dict(loss, flow, stop[, ctc]). mel (B, T, n_mels) normalised; mel_mask (B, T) bool; speaker (B,) ids."""
         c, P, M = self.c, self.c.patch, self.c.n_mels
         B = text.shape[0]
         H, H_mask = self.text_enc(text, text_mask)
         X, fmask = self.patchify(mel, mel_mask)                        # (B, n, P*M), (B, n, P)
         n = X.shape[1]
         pmask = fmask.any(-1)                                           # patches with at least one real frame
-        X_in = X if c.input_noise == 0 else X + c.input_noise * torch.randn_like(X)
+        X_in = X
+        if c.input_noise and self.training:
+            X_in = X + c.input_noise * torch.randn(X.shape, device=X.device, dtype=X.dtype, generator=generator)
         # teacher forcing: position t sees patches < t (the first input is a learned BOS vector)
         h = self.backbone_states(self.embed_inputs(X_in[:, :-1], bos=True), H, H_mask, speaker)   # (B, n, d)
 
@@ -552,7 +685,11 @@ class ARFlowTTS(nn.Module):
         v = self.head(xt, t, cs, pv)
         w = fm[..., None].to(v.dtype)                                   # padded frames of the last patch don't count
         flow_loss = (((v.float() - u.float()) ** 2) * w).sum() / (w.sum() * M).clamp(min=1)
-        return dict(loss=flow_loss + stop_loss, flow=flow_loss.detach(), stop=stop_loss.detach())
+        out = dict(loss=flow_loss + stop_loss, flow=flow_loss.detach(), stop=stop_loss.detach())
+        if self.ctc_head is not None:
+            ctc = char_ctc_loss(self.ctc_head(h), pmask.sum(1), text, text_mask.sum(1))
+            out.update(loss=out['loss'] + c.ctc_weight * ctc, ctc=ctc.detach())
+        return out
 
     # ---- sampling
     @torch.no_grad()
@@ -623,32 +760,38 @@ class DurationPredictor(nn.Module):
 class MMDiTFlowTTS(nn.Module):
     """Text encoder + duration predictor + cross-attention AdaLN-Zero DiT over the full Mel sequence.
 
-    Each Mel frame token is [noisy frame x_t ; masked condition frame] projected to `dim`. The condition holds the real
-    Mel outside a random span (70-100% of the clip) and zeros inside it; loss only on the span. At inference the
-    condition is the prompt Mel followed by zeros, so the prompt carries the voice (in-context cloning).
-    CFG: with probability cond_drop both text and prompt are hidden; with prompt_drop the prompt alone.
+    Each Mel frame token is [noisy frame x_t ; masked condition frame ; keep bit] projected to `dim`. The condition holds
+    the real Mel outside a random span (70-100% of the clip) and zeros inside it; loss only on the span. The keep bit is
+    1 where the condition is real: normalised Mel has mean zero, so a hidden frame would otherwise look like an average
+    one. At inference the condition is the prompt Mel followed by zeros, so the prompt carries the voice (in-context
+    cloning). CFG: with probability cond_drop both text and prompt are hidden; with prompt_drop the prompt alone.
     """
 
     def __init__(self, c: ModelConfig):
         super().__init__()
         self.c, d = c, c.dim
-        self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual)
+        self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual, c.canon)
         self.dur = DurationPredictor(c.text.dim)
-        self.inp = nn.Linear(2 * c.n_mels, d)
+        self.inp = nn.Linear(2 * c.n_mels + 1, d)
         self.spk = nn.Embedding(c.n_speakers, d)
         self.t_emb = TimestepMLP(d)
         self.rope = Rotary(d // c.n_heads, c.max_len)
         self.dit = Stack(c.n_layers, d, c.n_heads, ctx_dim=c.text.dim, adaln_dim=d, qk_norm=c.qk_norm,
-                         value_residual=c.value_residual, mlp_ratio=c.mlp_ratio)
+                         value_residual=c.value_residual, mlp_ratio=c.mlp_ratio, mhc_lanes=c.mhc_lanes,
+                         canon='centered' if c.canon else None)
         self.final = FinalLayer(d, d, c.n_mels)
+        self.ctc_head = nn.Linear(d, c.text.vocab) if c.ctc_weight > 0 else None
         self.fm = FlowMatching(c.sigma_min)
         init_weights(self, c.n_layers)
 
-    def velocity(self, x_t, cond_mel, t, H, H_mask, mel_mask, speaker):
-        h = self.inp(torch.cat([x_t, cond_mel], -1))
+    def dit_states(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker):
+        """keep_mask (B, T) bool: frames where cond_mel is real. Returns DiT hidden states and the conditioning vector."""
+        h = self.inp(torch.cat([x_t, cond_mel, keep_mask[..., None].to(x_t.dtype)], -1))
         cond = self.t_emb(t).to(h.dtype) + self.spk(speaker)
-        h = self.dit(h, rope=self.rope, key_mask=mel_mask, ctx=H, ctx_mask=H_mask, cond=cond)
-        return self.final(h, cond)
+        return self.dit(h, rope=self.rope, key_mask=mel_mask, ctx=H, ctx_mask=H_mask, cond=cond), cond
+
+    def velocity(self, x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker):
+        return self.final(*self.dit_states(x_t, cond_mel, keep_mask, t, H, H_mask, mel_mask, speaker))
 
     @staticmethod
     def span_mask(mel_mask, generator=None, lo=0.7, hi=1.0):
@@ -675,7 +818,8 @@ class MMDiTFlowTTS(nn.Module):
         cond_mel = mel * keep[..., None].to(mel.dtype)
         t = self.fm.sample_t(B, mel.device, generator)
         xt, u = self.fm.path(mel, t, generator=generator)
-        v = self.velocity(xt, cond_mel, t, H, H_mask, mel_mask, speaker)
+        h, cond = self.dit_states(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker)
+        v = self.final(h, cond)
         w = span[..., None].to(v.dtype)
         flow_loss = (((v.float() - u.float()) ** 2) * w).sum() / (w.sum() * c.n_mels).clamp(min=1)
 
@@ -685,7 +829,11 @@ class MMDiTFlowTTS(nn.Module):
             dur_loss = (((torch.log1p(d) - torch.log1p(durations.float())) ** 2) * text_mask).sum() / text_mask.sum()
         else:
             dur_loss = F.mse_loss(torch.log(d.sum(1) + 1), torch.log(mel_mask.sum(1).float() + 1))
-        return dict(loss=flow_loss + 0.1 * dur_loss, flow=flow_loss.detach(), dur=dur_loss.detach())
+        out = dict(loss=flow_loss + 0.1 * dur_loss, flow=flow_loss.detach(), dur=dur_loss.detach())
+        if self.ctc_head is not None:                        # not on text-dropped rows: they must stay text-free for CFG
+            ctc = char_ctc_loss(self.ctc_head(h), mel_mask.sum(1), text, text_mask.sum(1) * ~drop_all)
+            out.update(loss=out['loss'] + c.ctc_weight * ctc, ctc=ctc.detach())
+        return out
 
     @torch.no_grad()
     def predict_frames(self, text, text_mask):
@@ -694,9 +842,10 @@ class MMDiTFlowTTS(nn.Module):
 
     @torch.no_grad()
     def generate(self, text, text_mask, speaker, prompt_mel=None, total_frames=None, n_steps=16, cfg_scale=2.0,
-                 solver='euler', sway=-1.0, temperature=1.0, generator=None):
+                 solver='euler', sway=-1.0, temperature=1.0, generator=None, pci=True):
         """text: prompt text + target text when cloning; prompt_mel (B or 1, Tp, n_mels) normalised.
-        total_frames (B,) includes the prompt; default = duration predictor. Returns list of generated (T_i, n_mels)."""
+        total_frames (B,) includes the prompt; default = duration predictor. Returns list of generated (T_i, n_mels).
+        pci: keep the prompt frames of x_t on their exact flow path (FlowMatching.solve); no effect without a prompt."""
         B, dev, M = text.shape[0], text.device, self.c.n_mels
         Tp = 0 if prompt_mel is None else prompt_mel.shape[1]
         if total_frames is None:
@@ -704,22 +853,22 @@ class MMDiTFlowTTS(nn.Module):
         total_frames = torch.as_tensor(total_frames, device=dev).clamp(min=Tp + 8)
         T = int(total_frames.max())
         mel_mask = lengths_to_mask(total_frames, T)
-        cond_mel = torch.zeros(B, T, M, device=dev)
+        cond_mel, keep = torch.zeros(B, T, M, device=dev), torch.zeros(B, T, dtype=torch.bool, device=dev)
         if Tp:
-            cond_mel[:, :Tp] = prompt_mel.expand(B, -1, -1)
+            cond_mel[:, :Tp], keep[:, :Tp] = prompt_mel.expand(B, -1, -1), True
         H, H_mask = self.text_enc(text, text_mask)
         Hu, Hu_mask = self.text_enc(text, text_mask, drop=torch.ones(B, dtype=torch.bool, device=dev))
 
         def velocity(xt, t, guided):
             if not guided:
-                return self.velocity(xt, cond_mel, t, H, H_mask, mel_mask, speaker), None
-            v = self.velocity(torch.cat([xt, xt]), torch.cat([cond_mel, torch.zeros_like(cond_mel)]), torch.cat([t, t]),
-                              torch.cat([H, Hu]), torch.cat([H_mask, Hu_mask]), torch.cat([mel_mask, mel_mask]),
-                              torch.cat([speaker, speaker]))
+                return self.velocity(xt, cond_mel, keep, t, H, H_mask, mel_mask, speaker), None
+            v = self.velocity(torch.cat([xt, xt]), torch.cat([cond_mel, torch.zeros_like(cond_mel)]),
+                              torch.cat([keep, torch.zeros_like(keep)]), torch.cat([t, t]), torch.cat([H, Hu]),
+                              torch.cat([H_mask, Hu_mask]), torch.cat([mel_mask, mel_mask]), torch.cat([speaker, speaker]))
             return v[:B], v[B:]
 
         x0 = temperature * torch.randn(B, T, M, device=dev, generator=generator)
-        mel = self.fm.solve(velocity, x0, n_steps, solver, sway, cfg_scale)
+        mel = self.fm.solve(velocity, x0, n_steps, solver, sway, cfg_scale, prompt=cond_mel[:, :Tp] if pci and Tp else None)
         return [mel[b, Tp:int(total_frames[b])] for b in range(B)]
 
 
@@ -733,20 +882,23 @@ class DualARMimi16(nn.Module):
 
     def __init__(self, c: ModelConfig):
         super().__init__()
+        if c.ctc_weight:
+            raise ValueError('ctc_weight is for ar_flow and mmdit_flow; dual_ar_mimi16 has no CTC head')
         self.c, d, K, dd = c, c.dim, c.n_codebooks, c.head_dim
         self.EOS, self.BOS = MIMI_CODES, MIMI_CODES + 1
-        self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual)
+        self.text_enc = TextEncoder(c.text, c.max_len, c.qk_norm, c.value_residual, c.canon)
         self.spk = nn.Embedding(c.n_speakers, d)
         self.code_emb = nn.ModuleList([nn.Embedding(MIMI_CODES + 2, d) for _ in range(K)])   # + EOS, BOS
         self.rope = Rotary(d // c.n_heads, c.max_len)
-        self.trunk = Stack(c.n_layers, d, c.n_heads, ctx_dim=c.text.dim, qk_norm=c.qk_norm,
-                           value_residual=c.value_residual, mlp_ratio=c.mlp_ratio)
+        canon = 'causal' if c.canon else None
+        self.trunk = Stack(c.n_layers, d, c.n_heads, ctx_dim=c.text.dim, qk_norm=c.qk_norm, canon=canon,
+                           value_residual=c.value_residual, mlp_ratio=c.mlp_ratio, mhc_lanes=c.mhc_lanes)
         self.norm = nn.RMSNorm(d)
         self.depth_in = nn.Linear(d, dd)
         self.depth_emb = nn.ModuleList([nn.Embedding(MIMI_CODES, dd) for _ in range(K - 1)])
         self.depth_pos = nn.Parameter(torch.zeros(1, K, dd))
         self.depth = Stack(c.head_layers, dd, c.head_heads, qk_norm=c.qk_norm, value_residual=c.value_residual,
-                           mlp_ratio=c.mlp_ratio)
+                           mlp_ratio=c.mlp_ratio, canon=canon)
         self.depth_norm = nn.RMSNorm(dd)
         self.heads = nn.ModuleList([nn.Linear(dd, MIMI_CODES + (1 if k == 0 else 0), bias=False) for k in range(K)])
         init_weights(self, c.n_layers)
@@ -882,7 +1034,8 @@ def get_muon_param_groups(model, lr=3e-4, muon_lr=0.02, wd=0.1):
 
     Muon: the 2D weight of every `HiddenLinear` (attention q/k/v/o, cross-attention, SwiGLU, conformer pointwise).
     AdamW with weight decay: other matrices (embeddings, input/output projections, heads, AdaLN modulation, timestep
-    MLPs) and convolution kernels. AdamW without decay: norms, biases, value-residual gates, learned vectors.
+    MLPs) and convolution kernels. AdamW without decay: norms, biases, value-residual gates, learned vectors, and the
+    lane-mixing parameters of LaneMix (M_res is a small 2D matrix, but not a hidden one: never Muon).
     Returns (muon_groups, adamw_groups), each a list of param-group dicts (with 'name' for logging).
     """
     muon, decay, no_decay, seen = [], [], [], set()
@@ -895,7 +1048,7 @@ def get_muon_param_groups(model, lr=3e-4, muon_lr=0.02, wd=0.1):
                 muon.append(p)
             elif pname == 'weight' and isinstance(m, (nn.Linear, nn.Embedding, nn.Conv1d)):
                 decay.append(p)
-            else:                                            # norms, biases, gates, learned vectors / position tables
+            else:                                            # norms, biases, gates, lane mixing, learned vectors
                 no_decay.append(p)
     muon_groups = [dict(params=muon, lr=muon_lr, weight_decay=wd, name='muon_hidden')]
     adamw_groups = [dict(params=decay, lr=lr, weight_decay=wd, name='adamw_decay'),
@@ -923,6 +1076,10 @@ class Muon(torch.optim.Optimizer):
     def __init__(self, params, lr=0.02, momentum=0.95, weight_decay=0.0, nesterov=True):
         super().__init__(params, dict(lr=lr, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov))
 
+    def adjust(self, u, state):
+        """Hook for subclasses: change the orthogonalised update before it is scaled and applied."""
+        return u
+
     @torch.no_grad()
     def step(self, closure=None):
         for g in self.param_groups:
@@ -933,14 +1090,36 @@ class Muon(torch.optim.Optimizer):
                 st = self.state[p]
                 buf = st.setdefault('buf', torch.zeros_like(p.grad))
                 buf.mul_(g['momentum']).add_(p.grad)
-                u = newton_schulz(p.grad.add(buf, alpha=g['momentum']) if g['nesterov'] else buf)
+                u = self.adjust(newton_schulz(p.grad.add(buf, alpha=g['momentum']) if g['nesterov'] else buf), st)
                 if g['weight_decay']:
                     p.mul_(1 - g['lr'] * g['weight_decay'])
                 p.add_(u, alpha=-g['lr'] * max(1.0, p.size(0) / p.size(1)) ** 0.5)
 
 
-def build_optimizers(model, lr=3e-4, muon_lr=0.02, wd=0.1, fused=False):
-    """[AdamW, Muon] over the split from get_muon_param_groups."""
+class NorMuon(Muon):
+    """Muon with a per-neuron step size. Each row of the orthogonalised update (one output neuron of a Linear) is divided
+    by the root of its running mean square (EMA beta2, bias-corrected), so rows that keep getting small updates catch up.
+    The result is scaled back to the Frobenius norm it had, so a learning rate tuned for Muon carries over unchanged."""
+
+    def __init__(self, params, lr=0.02, momentum=0.95, weight_decay=0.0, nesterov=True, beta2=0.95):
+        super().__init__(params, lr, momentum, weight_decay, nesterov)
+        self.beta2 = beta2
+
+    def adjust(self, u, state):
+        u, b = u.float(), self.beta2
+        if 'v_row' not in state:
+            state['v_row'], state['t'] = torch.zeros_like(u[:, :1]), 0
+        state['t'] += 1
+        state['v_row'].mul_(b).add_(u.pow(2).mean(dim=-1, keepdim=True), alpha=1 - b)
+        w = u / ((state['v_row'] / (1 - b ** state['t'])).sqrt() + 1e-8)
+        return w * (u.norm() / w.norm().clamp_min(1e-12))
+
+
+HIDDEN_OPTS = {'muon': Muon, 'normuon': NorMuon}
+
+
+def build_optimizers(model, lr=3e-4, muon_lr=0.02, wd=0.1, fused=False, opt='muon'):
+    """[AdamW, Muon or NorMuon] over the split from get_muon_param_groups."""
     muon_groups, adamw_groups = get_muon_param_groups(model, lr, muon_lr, wd)
     adamw = torch.optim.AdamW(adamw_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=fused)
-    return [adamw, Muon(muon_groups, lr=muon_lr, weight_decay=wd)]
+    return [adamw, HIDDEN_OPTS[opt](muon_groups, lr=muon_lr, weight_decay=wd)]
