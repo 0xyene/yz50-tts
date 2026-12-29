@@ -37,7 +37,7 @@ FEAT="${FEAT:-audiovae2}"
 FMT="${FMT:-npz}"
 DEVICE="${DEVICE:-cuda}"
 SEED="${SEED:-1337}"
-SPEAKER_ID="${SPEAKER_ID:-2}"
+SPEAKER_ID="${SPEAKER_ID:-6}"  # src/common.py: ME=6 (PAD=0,BOS=1,SEP=2,EOS=3,MALE=4,FEMALE=5,ME=6)
 
 # Data Engine v2 (60% synthetic Alania + 40% filtered real expressive)
 ALANIA_SHARDS_START="${ALANIA_SHARDS_START:-1}"
@@ -83,7 +83,7 @@ ROLLOUT_MANIFEST="${ROLLOUT_MANIFEST:-$OUT/rollouts.jsonl}"
 PREF_MANIFEST="${PREF_MANIFEST:-$OUT/preferences.jsonl}"
 REPLAY_DATA="${REPLAY_DATA:-$CACHE/alania_synth}"
 EXPRESSIVE_DATA="${EXPRESSIVE_DATA:-$CACHE/antalia_voice $CACHE/alania_captions $CACHE/emotional_tr}"
-TARGET_VOICE_DATA="${TARGET_VOICE_DATA:-$DISTILL_OUT}"
+TARGET_VOICE_DATA="${TARGET_VOICE_DATA:-$DISTILL_OUT/audiovae2}"
 VAL_DATA="${VAL_DATA:-}"
 USE_LORA="${USE_LORA:-0}"
 LORA_R="${LORA_R:-32}"
@@ -261,8 +261,8 @@ stage_mine_short() {
     --out "$SHORT_OUT" \
     --min_words 1 --max_words 3 \
     --min_dur 0.35 --max_dur 1.6 \
-    --pad_ms 60 --min_score 0.4 --max_per_phrase 3 \
-    --speaker "$SPEAKER_ID" --device "$DEVICE"
+    --pad_ms 60 --min_score 0.45 --max_per_phrase 5 \
+    --speaker "$SPEAKER_ID" --device "$DEVICE" --cache_audiovae2
 }
 
 stage_anneal() {
@@ -338,7 +338,7 @@ stage_short_sft() {
     --ckpt "$VOICE_LOCK_CKPT"
     --out "$OUT/short_sft"
     --run stage3_short_sft
-    --target_data "$SHORT_OUT"
+    --target_data "$SHORT_OUT/audiovae2"
     --replay_data "${rep_arr[@]}"
     --speaker "$SPEAKER_ID"
     --max_short_seconds 1.6

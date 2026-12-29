@@ -426,11 +426,25 @@ def render_markdown(report: dict[str, Any]) -> str:
                         f"{row['pitch_sd_st']:.2f} | {row['voiced']:.2f} |"
                     )
             lines.append("")
-            lines.append(
-                "*Key confirmation: unstretched VoxCPM2 `clone` dropped pauses from `1.00 → 0.25` and sped up to `24.23 cps`; "
-                "WSOLA-slowed `slow` clones eliminated pauses entirely (`0.00`); raising CFG `1.0 → 2.5` on v3 crushed pauses `0.56 → 0.19` and pushed speed `20.12 → 25.41 cps`.*"
-            )
-            lines.append("")
+            nr = nat["nat_run1"]
+            notes: list[str] = []
+            if "real" in nr and "clone" in nr:
+                notes.append(
+                    f"unstretched VoxCPM2 `clone` shifted pauses `{nr['real']['pauses']:.2f} → {nr['clone']['pauses']:.2f}` "
+                    f"at `{nr['clone']['cps']:.2f} cps`"
+                )
+            if "slow" in nr:
+                notes.append(
+                    f"WSOLA-slowed `slow` clones measured `{nr['slow']['pauses']:.2f}` pauses at `{nr['slow']['cps']:.2f} cps`"
+                )
+            if "v3_cfg1.0" in nr and "v3_cfg2.5" in nr:
+                notes.append(
+                    f"raising CFG `1.0 → 2.5` on v3 shifted pauses `{nr['v3_cfg1.0']['pauses']:.2f} → {nr['v3_cfg2.5']['pauses']:.2f}` "
+                    f"and speed `{nr['v3_cfg1.0']['cps']:.2f} → {nr['v3_cfg2.5']['cps']:.2f} cps`"
+                )
+            if notes:
+                lines.append("*Key confirmation: " + "; ".join(notes) + ".*")
+                lines.append("")
         if bakeoff and "utmos_ceiling" in bakeoff:
             uc = bakeoff["utmos_ceiling"]
             parts = ", ".join(f"`{k}={v:.3f}`" for k, v in uc.items())

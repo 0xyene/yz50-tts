@@ -372,8 +372,12 @@ class TestStage1Audit(unittest.TestCase):
         for token in (
             "ar_vae2_frontier", "f5_mas_shortcut", "ar_dual_cfg_r4",
             "17.7 cps", "1.00", "38.3", "stop_pos_weight", "2.50", "3.57", "0.22",
+            "24.20 cps",
         ):
             self.assertIn(token, md)
+        # Dynamic nat_run1 summary must not leak hardcoded numbers from real disk data
+        self.assertNotIn("24.23 cps", md)
+        self.assertNotIn("0.56 → 0.19", md)
 
     def test_audit_cli_writes_output(self) -> None:
         out_md = self.tmp / "audit.md"
@@ -429,13 +433,13 @@ class TestColabOrchestrator(unittest.TestCase):
             "data_cache": ("-m pipeline.sources_v2", "--source alania_synth", "--source alania_captions", "--source antalia_voice", "--tts_threshold"),
             "voxcpm_lora": ("pipeline/distill_v2.py", "--prep_lora", "run_lora_colab.sh"),
             "distill_v2": ("pipeline/distill_v2.py", "--max_timbre_z", "--max_start_cer", "--cache_audiovae2"),
-            "mine_short": ("pipeline/short_utterances.py", "--in_dir", "--min_words 1", "--max_words 3", "--max_dur 1.6"),
-            "anneal": ("exp/posttrain_v4.py", "--stage anneal", "--target_data", "--resume"),
-            "voice_lock": ("exp/posttrain_v4.py", "--stage voice_lock", "--replay_frac 0.45", "--w_vel 0.5"),
-            "short_sft": ("exp/posttrain_v4.py", "--stage short_sft", "--max_short_seconds 1.6", "--replay_frac 0.50"),
-            "rft": ("exp/posttrain_v4.py", "--stage rft", "--rollout_manifest", "--replay_data"),
-            "nft": ("exp/posttrain_v4.py", "--stage nft", "--pref_manifest", "--kl_weight"),
-            "dpo": ("exp/posttrain_v4.py", "--stage dpo", "--pref_manifest", "--stop_dpo_weight"),
+            "mine_short": ("pipeline/short_utterances.py", "--in_dir", "--min_words 1", "--max_words 3", "--max_dur 1.6", "--speaker 6", "--cache_audiovae2"),
+            "anneal": ("exp/posttrain_v4.py", "--stage anneal", "--target_data", "--speaker 6", "--resume"),
+            "voice_lock": ("exp/posttrain_v4.py", "--stage voice_lock", "/me_distill_v2/audiovae2", "--speaker 6", "--replay_frac 0.45", "--w_vel 0.5"),
+            "short_sft": ("exp/posttrain_v4.py", "--stage short_sft", "/me_short_mms/audiovae2", "/me_distill_v2/audiovae2", "--speaker 6", "--max_short_seconds 1.6", "--replay_frac 0.50"),
+            "rft": ("exp/posttrain_v4.py", "--stage rft", "--rollout_manifest", "--replay_data", "--speaker 6"),
+            "nft": ("exp/posttrain_v4.py", "--stage nft", "--pref_manifest", "--kl_weight", "--speaker 6"),
+            "dpo": ("exp/posttrain_v4.py", "--stage dpo", "--pref_manifest", "--stop_dpo_weight", "--speaker 6"),
         }
         for stage in self.ALL_STAGES:
             proc = self._run_sh(stage)
