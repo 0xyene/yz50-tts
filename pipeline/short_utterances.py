@@ -28,8 +28,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from pipeline.core import LeakCheck, ME, plain, resample  # noqa: E402
+from pipeline.core import LeakCheck, ME, device as core_device, plain, resample  # noqa: E402
 from pipeline.distill_v2 import build_leak_check  # noqa: E402
+from src.common import encode_text  # noqa: E402
 
 MMS_SR = 16000
 DEFAULT_MIN_WORDS = 1
@@ -349,6 +350,26 @@ def iter_utterances(in_dirs: Sequence[str]) -> Iterable[tuple[str, str, np.ndarr
                 yield stem, text, wav.mean(1), int(sr)
 
 
+def _flush_short_vae_shard(
+    vae_dir: str,
+    shard_idx: int,
+    buf: list[tuple[np.ndarray, np.ndarray, int]],
+) -> str:
+    os.makedirs(vae_dir, exist_ok=True)
+    path = os.path.join(vae_dir, f'short_utterances_{shard_idx:04d}.npz')
+    tmp = path[:-4] + '.part.npz'
+    np.savez(
+        tmp,
+        feat=np.concatenate([b[0] for b in buf]),
+        lens=np.array([len(b[0]) for b in buf], dtype=np.int32),
+        text=np.concatenate([b[1] for b in buf]).astype(np.int16),
+        text_lens=np.array([len(b[1]) for b in buf], dtype=np.int32),
+        speaker=np.array([b[2] for b in buf], dtype=np.int8),
+    )
+    os.replace(tmp, path)
+    return path
+
+
 def mine_short_utterances(
     utterances: Iterable[tuple[str, str, np.ndarray, int]],
     out_dir: str,
@@ -365,10 +386,40 @@ def mine_short_utterances(
     max_per_phrase: int = DEFAULT_MAX_PER_PHRASE,
     speaker_tag: int = ME,
     leak: LeakCheck | None = None,
+    vae: Any = None,
+    shard_clips: int = 500,
+    vae_batch: int = 16,
 ) -> dict[str, Any]:
-    """Mine 1–3 word short utterances from `(utt_id, text, wav, sr)` into `out_dir`."""
+    """Mine 1–3 word short utterances from `(utt_id, text, wav, sr)` into `out_dir`.
+
+    When `vae` (e.g. `AudioVAE2`) is provided, also writes `<out_dir>/audiovae2/short_utterances_0000.npz`
+    feature shards (`feat/lens/text/text_lens/speaker`, float16) directly consumable by
+    `exp/posttrain_v4.py --stage short_sft` and `exp/lab_v4_codec.py`.
+    """
     os.makedirs(out_dir, exist_ok=True)
     meta_path = os.path.join(out_dir, 'metadata.jsonl')
+    vae_dir = os.path.join(out_dir, 'audiovae2')
+    vae_wait: list[tuple[np.ndarray, int, list[int], int]] = []
+    vae_buf: list[tuple[np.ndarray, np.ndarray, int]] = []
+    vae_shards: list[str] = []
+
+    def _encode_vae_wait() -> None:
+        if not vae_wait or vae is None:
+            return
+        # Group by sample rate so mixed-SR inputs (e.g., 24 kHz + 48 kHz) encode accurately
+        by_sr: dict[int, list[int]] = collections.defaultdict(list)
+        for idx, (_, sr_i, _, _) in enumerate(vae_wait):
+            by_sr[sr_i].append(idx)
+        encoded: list[tuple[np.ndarray, np.ndarray, int] | None] = [None] * len(vae_wait)
+        for sr_i, idxs in by_sr.items():
+            wavs_i = [vae_wait[k][0] for k in idxs]
+            zs = vae.encode_batch(wavs_i, sr=sr_i)
+            for k, z in zip(idxs, zs):
+                arr = z.detach().cpu().numpy() if hasattr(z, 'detach') else np.asarray(z)
+                _, _, ids_k, spk_k = vae_wait[k]
+                encoded[k] = (arr.astype(np.float16), np.asarray(ids_k, dtype=np.int16), int(spk_k))
+        vae_buf.extend(item for item in encoded if item is not None)
+        vae_wait.clear()
 
     phrase_counts: collections.Counter[str] = collections.Counter()
     rejected: collections.Counter[str] = collections.Counter()
@@ -407,7 +458,7 @@ def mine_short_utterances(
             rejected.update(rej)
             # Prefer highest-confidence spans first when enforcing phrase diversity cap
             spans.sort(key=lambda sp: -sp['score'])
-            for k_idx, sp in enumerate(spans):
+            for sp in spans:
                 phrase_key = plain(sp['text'])
                 if max_per_phrase and phrase_counts[phrase_key] >= max_per_phrase:
                     rejected['phrase_cap'] += 1
@@ -439,7 +490,26 @@ def mine_short_utterances(
                 total_s += sp['dur_s']
                 word_hist[int(sp['words'])] += 1
 
-    report = dict(
+                if vae is not None:
+                    ids = encode_text(sp['text'])
+                    if ids:
+                        vae_wait.append((sp['wav'], int(sp['sr']), ids, int(speaker_tag)))
+                        if len(vae_wait) >= vae_batch:
+                            _encode_vae_wait()
+                        if len(vae_buf) >= shard_clips:
+                            vae_shards.append(_flush_short_vae_shard(vae_dir, len(vae_shards), vae_buf))
+                            vae_buf.clear()
+
+    if vae is not None:
+        _encode_vae_wait()
+        if vae_buf:
+            vae_shards.append(_flush_short_vae_shard(vae_dir, len(vae_shards), vae_buf))
+            vae_buf.clear()
+        os.makedirs(vae_dir, exist_ok=True)
+        with open(os.path.join(vae_dir, 'short_utterances.complete'), 'w', encoding='utf-8'):
+            pass
+
+    report: dict[str, Any] = dict(
         utterances_processed=n_utts,
         spans_kept=n_kept,
         unique_phrases=len(phrase_counts),
@@ -447,6 +517,9 @@ def mine_short_utterances(
         word_counts=dict(sorted(word_hist.items())),
         rejected=dict(rejected.most_common()),
     )
+    if vae is not None:
+        report['audiovae2_dir'] = os.path.abspath(vae_dir)
+        report['audiovae2_shards'] = len(vae_shards)
     with open(os.path.join(out_dir, 'report.json'), 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
     return report
@@ -466,6 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--max_per_phrase', type=int, default=DEFAULT_MAX_PER_PHRASE)
     ap.add_argument('--speaker', type=int, default=ME)
     ap.add_argument('--device', default='auto')
+    ap.add_argument('--cache_audiovae2', action='store_true', help='Also write AudioVAE2 (25Hz x 64) latent .npz shards into <out>/audiovae2')
     ap.add_argument('--no_leak_check', action='store_true', help='Skip HF eval LeakCheck (offline mode)')
     return ap
 
@@ -474,6 +548,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
     aligner = MMSForcedAligner(device=a.device)
     leak = None if a.no_leak_check else build_leak_check()
+    vae = None
+    if a.cache_audiovae2:
+        from exp.audiovae2 import AudioVAE2
+        dev = core_device() if a.device == 'auto' else a.device
+        vae = AudioVAE2.from_pretrained(dev)
     report = mine_short_utterances(
         iter_utterances(a.in_dir),
         a.out,
@@ -487,6 +566,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_per_phrase=a.max_per_phrase,
         speaker_tag=a.speaker,
         leak=leak,
+        vae=vae,
     )
     print(json.dumps(report, ensure_ascii=False))
     return 0

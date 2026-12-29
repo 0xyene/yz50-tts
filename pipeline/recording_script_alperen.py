@@ -391,8 +391,8 @@ def render_recording_guide_markdown() -> str:
         "python3 -m pipeline.distill_v2 --me $D/me_raw --conv_me $D/me_conv --lora $D/voxcpm2_lora/ckpt/latest \\",
         "    --out $D/me_distill_v2 --n 3000 --k 3 --out_sr 48000 --cache_audiovae2",
         "",
-        "# 5. Mine 1-3 word short utterances (0.35-1.60 s) via MMS forced alignment for Stage-3 Short-Utterance SFT",
-        "python3 -m pipeline.short_utterances --in_dir $D/me_raw $D/me_conv $D/me_distill_v2 --out $D/me_short_sft",
+        "# 5. Mine 1-3 word short utterances (0.35-1.60 s) via MMS forced alignment + AudioVAE2 cache for Stage-3 SFT",
+        "python3 -m pipeline.short_utterances --in_dir $D/me_raw $D/me_conv $D/me_distill_v2 --out $D/me_short_sft --cache_audiovae2",
         "```",
         "",
     ])

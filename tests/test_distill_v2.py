@@ -509,6 +509,46 @@ class TestShortUtteranceMiner(unittest.TestCase):
                 self.assertLess(abs(float(seg[0])), 1e-4)
                 self.assertLess(abs(float(seg[-1])), 1e-4)
 
+    def test_mine_short_utterances_audiovae2_cache_and_cli_flag(self):
+        # Verify CLI parser accepts --cache_audiovae2
+        args = SU.build_parser().parse_args(['--in_dir', '/tmp/a', '--out', '/tmp/b', '--cache_audiovae2'])
+        self.assertTrue(args.cache_audiovae2)
+
+        # Mixed sample rates (48 kHz + 24 kHz) cached into <out>/audiovae2/short_utterances_0000.npz
+        wav48 = expressive_voice(2.0, sr=48000, seed=31)
+        wav24 = expressive_voice(2.0, sr=24000, seed=32)
+
+        def mock_aligner(_wav16k, words, rom_words):
+            return [
+                SU.WordSpan(words[0], rom_words[0], 0.20, 0.60, 0.91),
+                SU.WordSpan(words[1], rom_words[1], 0.65, 1.05, 0.89),
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, 'short_vae')
+            rep = SU.mine_short_utterances(
+                [('u48', 'Tamam şimdi', wav48, 48000), ('u24', 'Bir dakika', wav24, 24000)],
+                out_dir,
+                mock_aligner,
+                vae=FakeAudioVAE2(),
+                shard_clips=10,
+                vae_batch=4,
+            )
+            self.assertEqual(rep['spans_kept'], 6)
+            self.assertEqual(rep['audiovae2_shards'], 1)
+            shard_path = os.path.join(out_dir, 'audiovae2', 'short_utterances_0000.npz')
+            self.assertTrue(os.path.exists(shard_path))
+            self.assertTrue(os.path.exists(os.path.join(out_dir, 'audiovae2', 'short_utterances.complete')))
+            with np.load(shard_path) as z:
+                self.assertTrue({'feat', 'lens', 'text', 'text_lens', 'speaker'} <= set(z.files))
+                self.assertEqual(z['feat'].dtype, np.float16)
+                self.assertEqual(z['feat'].shape[1], 64)
+                self.assertEqual(len(z['lens']), 6)
+                self.assertEqual(int(z['lens'].sum()), z['feat'].shape[0])
+                self.assertEqual(len(z['text_lens']), 6)
+                self.assertEqual(int(z['text_lens'].sum()), len(z['text']))
+                self.assertTrue(np.all(z['speaker'] == ME))
+
 
 # ---------------------------------------------------------------- 7. Recording script & guide
 class TestRecordingScriptAndGuide(unittest.TestCase):
