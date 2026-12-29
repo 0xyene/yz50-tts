@@ -31,6 +31,7 @@ from src.tr_normalize import (
     tr_upper,
 )
 from pipeline.sources_v2 import (
+    DEFAULT_HELD_OUT,
     LeakCheckV2,
     MixturePlanner,
     PrepConfig,
@@ -52,6 +53,7 @@ from pipeline.sources_v2 import (
     iter_emotional_tr,
     iter_freya_yodas,
     iter_tsc_clean,
+    load_val_texts,
     measure_naturalness,
     preprocess_clip,
     read_manifest,
@@ -281,6 +283,38 @@ class TestLeakCheckV2(unittest.TestCase):
         self.assertFalse(leak.hit('Yarın sabah kahve içip parka yürüyelim.'))
         self.assertIsNone(leak.match_source('Yarın sabah kahve içip parka yürüyelim.'))
 
+    def test_held_out_default_protection_and_val_texts_loader(self) -> None:
+        # Default build_leak_check includes me_read/val HELD_OUT automatically
+        leak_default = build_leak_check(freya_texts=[], antalia_texts=[])
+        for sent in DEFAULT_HELD_OUT:
+            self.assertTrue(leak_default.hit(sent), sent)
+            self.assertEqual(leak_default.match_source(sent), 'held_out')
+        # Also catches normalized time variant of HELD_OUT[7]
+        self.assertTrue(leak_default.hit('Şu anda 11:30dan sonra ilaç verilmemeli.'))
+
+        # Can be explicitly disabled when needed
+        leak_no_held = build_leak_check(freya_texts=[], antalia_texts=[], include_held_out=False)
+        self.assertFalse(leak_no_held.hit(DEFAULT_HELD_OUT[0]))
+
+        # load_val_texts reads .jsonl, .json, and .txt files cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            p_jsonl = os.path.join(tmp, 'v.jsonl')
+            p_json = os.path.join(tmp, 'v.json')
+            p_txt = os.path.join(tmp, 'v.txt')
+            with open(p_jsonl, 'w', encoding='utf-8') as f:
+                f.write(json.dumps({'text': 'Birinci doğrulama cümlesi buradadır.'}, ensure_ascii=False) + '\n')
+            with open(p_json, 'w', encoding='utf-8') as f:
+                json.dump([{'prompt': 'İkinci doğrulama cümlesi buradadır.'}], f, ensure_ascii=False)
+            with open(p_txt, 'w', encoding='utf-8') as f:
+                f.write('Üçüncü doğrulama cümlesi buradadır.\n')
+
+            loaded = load_val_texts([p_jsonl, p_json, p_txt])
+            self.assertEqual(len(loaded), 3)
+            leak_val = build_leak_check(val_texts=loaded, freya_texts=[], antalia_texts=[])
+            for s in loaded:
+                self.assertTrue(leak_val.hit(s))
+                self.assertEqual(leak_val.match_source(s), 'val')
+
     def test_offline_cache_roundtrip_and_fail_loud(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # Write offline benchmark cache files
@@ -471,6 +505,24 @@ class TestSourcesAndContaminationGating(unittest.TestCase):
         ))
         self.assertEqual([c.key for c in caps], ['alania_captions:u_ok'])
         self.assertEqual(caps[0].licence, 'CC-BY-3.0')
+
+        # 1b. alania_captions real lazy join with espnet/yodas3 (audio_lookup=None, captions-only rows)
+        yodas_stream = [
+            {'utt_id': 'u_unmatched', 'audio': {'array': wav48, 'sampling_rate': 48000}},
+            {'utt_id': 'u_lowbw', 'audio': {'array': wav48, 'sampling_rate': 48000}},
+            {'utt_id': 'u_noisy', 'audio': {'array': wav48, 'sampling_rate': 48000}},
+            {'utt_id': 'u_ok', 'audio': {'array': wav48, 'sampling_rate': 48000}},
+        ]
+        joined_caps = list(iter_alania_captions(
+            captions_rows=cap_rows,
+            yodas_rows=yodas_stream,
+            audio_lookup=None,
+            min_bw_hz=16000.0,
+        ))
+        self.assertEqual([c.key for c in joined_caps], ['alania_captions:u_ok'])
+        self.assertEqual(joined_caps[0].sr, 48000)
+        self.assertEqual(joined_caps[0].meta.get('environment'), 'studio')
+        self.assertEqual(len(joined_caps[0].audio), len(wav48))
 
         # 2. emotional_tr: preserves emotion + style tags (whisper, laughter, sigh, normal)
         emo_rows = [

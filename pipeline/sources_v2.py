@@ -371,22 +371,77 @@ def load_antalia_eval(cache_dir: Optional[str] = None) -> List[str]:
     return texts
 
 
+# Canonical me_read/val held-out sentences (synced with exp/codec_vs_mel_ceiling.HELD_OUT)
+DEFAULT_HELD_OUT: Tuple[str, ...] = (
+    'şimdi bir çözüm sunayım, lütfen bekleyin.',
+    'hoş geldin, ne istiyorsun?',
+    "mastercard'la ödeme yapmak gerçekten keyifli!",
+    'memnuniyet anketi soruları nasıl olmalı?',
+    'maksadın hâsıl olması için bir imkanın bulunması lazımdır.',
+    "güvenilirlik ile ilgili blockchain'de ilk akla takılan soru kişilerin kendi gizliliği oluyor.",
+    "batman'da doğan biri, fethiye'ye taşındı mı?",
+    'şu anda on bir otuzdan sonra ilaç verilmemeli.',
+)
+
+
+def load_held_out_eval() -> List[str]:
+    """Load me_read/val HELD_OUT sentences from exp/codec_vs_mel_ceiling.py (with safe offline fallback)."""
+    try:
+        from exp.codec_vs_mel_ceiling import HELD_OUT
+        return list(HELD_OUT)
+    except Exception:
+        return list(DEFAULT_HELD_OUT)
+
+
+def load_val_texts(paths: Sequence[str]) -> List[str]:
+    """Load additional validation/held-out texts from .jsonl, .json, or plain .txt files."""
+    out: List[str] = []
+    text_keys = ('text', 'prompt', 'text_spoken', 'sentence', 'transcript')
+    for path in paths:
+        if not path:
+            continue
+        low = path.lower()
+        if low.endswith('.jsonl'):
+            out.extend(_read_jsonl_texts(path))
+        elif low.endswith('.json'):
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, str) and item.strip():
+                        out.append(item.strip())
+                    elif isinstance(item, dict):
+                        for k in text_keys:
+                            if item.get(k):
+                                out.append(str(item[k]))
+                                break
+        else:
+            with open(path, encoding='utf-8') as f:
+                for line in f:
+                    s = line.strip()
+                    if s:
+                        out.append(s)
+    return out
+
+
 def build_leak_check(
     val_texts: Iterable[str] = (),
     *,
     include_freya: bool = True,
     include_antalia: bool = True,
+    include_held_out: bool = True,
     freya_texts: Optional[Iterable[str]] = None,
     antalia_texts: Optional[Iterable[str]] = None,
     cache_dir: Optional[str] = None,
     allow_offline_fallback: bool = False,
 ) -> LeakCheckV2:
-    """Build LeakCheckV2 loaded with Freya-TR-Eval + Antalia-eval + validation texts.
+    """Build LeakCheckV2 loaded with Freya-TR-Eval + Antalia-eval + me_read/val HELD_OUT + val_texts.
 
     Args:
-        val_texts: Additional held-out / validation texts (e.g. me_read/val).
+        val_texts: Additional held-out / validation texts (e.g. extra me_read/val readings).
         include_freya: Include `freyavoice/freya-tr-eval`.
         include_antalia: Include `cloud0day3/antalia-eval` (120 prompts).
+        include_held_out: Include `me_read/val` (`HELD_OUT` from `exp/codec_vs_mel_ceiling.py`), True by default.
         freya_texts: Optional pre-loaded Freya texts (bypasses network/cache for offline use).
         antalia_texts: Optional pre-loaded Antalia-eval texts (bypasses network/cache for offline use).
         cache_dir: Directory for local JSONL benchmark caches.
@@ -422,6 +477,9 @@ def build_leak_check(
                     ) from e
                 warnings.warn(f'Offline fallback: could not load {ANTALIA_EVAL_REPO}: {e}', RuntimeWarning)
                 named['antalia'] = []
+
+    if include_held_out:
+        named['held_out'] = load_held_out_eval()
 
     vals = list(val_texts)
     if vals:
@@ -887,10 +945,56 @@ def _is_clean_caption_noise(row: Dict[str, Any], allowed_noise: Sequence[str], m
     return True
 
 
+def _build_alania_caption_clip(utt_id: str, row: Dict[str, Any], audio: Union[np.ndarray, bytes], sr: int) -> RawClip:
+    text = str(row.get('text_spoken') or row.get('text') or row.get('transcript') or '').strip()
+    meta = {
+        k: row[k]
+        for k in (
+            'bandwidth', 'bw_hz', 'noise', 'noise_level', 'reverberation',
+            'environment', 'acoustics', 'speaking_rate', 'pace', 'pitch',
+            'pitch_level', 'gender', 'caption', 'snr', 'snr_db',
+        )
+        if k in row and row[k] is not None
+    }
+    return RawClip(
+        key=f'alania_captions:{utt_id}',
+        audio=audio,
+        sr=sr,
+        text=text,
+        source='alania_captions',
+        licence=str(row.get('license') or row.get('licence') or SOURCES['alania_captions']['licence']),
+        kind='real',
+        speaker=MALE if row.get('gender') == 'male' else FEMALE if row.get('gender') == 'female' else None,
+        meta=meta,
+    )
+
+
+def _stream_yodas3_tr(configs: Sequence[str] = ('tr000', 'tr100'), split: str = 'train') -> Iterator[Dict[str, Any]]:
+    """Lazily stream Turkish audio rows from `espnet/yodas3`."""
+    from datasets import load_dataset
+    repo = SOURCES['alania_captions']['audio_repo']
+    loaded_any = False
+    last_err: Optional[Exception] = None
+    for cfg in configs:
+        try:
+            ds = load_dataset(repo, cfg, split=split, streaming=True)
+            loaded_any = True
+            yield from ds
+        except Exception as e:
+            last_err = e
+    if not loaded_any:
+        try:
+            yield from load_dataset(repo, split=split, streaming=True)
+        except Exception as e:
+            raise RuntimeError(f'Failed to stream {repo} ({configs}): {last_err or e}') from e
+
+
 def iter_alania_captions(
     *,
     captions_rows: Optional[Iterable[Dict[str, Any]]] = None,
+    yodas_rows: Optional[Iterable[Dict[str, Any]]] = None,
     audio_lookup: Optional[Callable[[str, Dict[str, Any]], Optional[Tuple[Union[np.ndarray, bytes], int]]]] = None,
+    yodas_configs: Sequence[str] = ('tr000', 'tr100'),
     min_bw_hz: float = 16000.0,
     min_snr_meta: Optional[float] = None,
     allowed_noise: Sequence[str] = ('very clean', 'clean', 'almost no noise', 'low', 'slightly noisy'),
@@ -900,23 +1004,23 @@ def iter_alania_captions(
 
     Filters `bandwidth >= min_bw_hz` (default 16000 Hz) and clean/low-noise captions,
     carrying caption metadata for `<studio>`/`<wild>`, pace, pause, and pitch tags.
+
+    Audio resolution order:
+      1. If `audio_lookup` is provided, calls `audio_lookup(utt_id, row)`.
+      2. Else if a caption row already contains `'audio'`, uses it directly.
+      3. Else indexes filtered captions by `utt_id`/`audio_id`/`id` and joins them
+         lazily against `yodas_rows` (or streamed `espnet/yodas3` Turkish shards).
     """
     if captions_rows is None:
         from datasets import load_dataset
         captions_rows = load_dataset(SOURCES['alania_captions']['repo'], split='train', streaming=True)
 
-    if audio_lookup is None:
-        # Lazy YODAS3 lookup if rows do not already embed audio
-        def _yodas3_lookup(utt_id: str, row: Dict[str, Any]) -> Optional[Tuple[Union[np.ndarray, bytes], int]]:
-            if row.get('audio') is not None:
-                return _extract_audio_field(row['audio'], 16000)
-            return None
-        audio_lookup = _yodas3_lookup
-
     yielded = 0
+    pending_by_id: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+
     for idx, row in enumerate(captions_rows):
         if limit is not None and yielded >= limit:
-            break
+            return
         bw = row.get('bandwidth') or row.get('bw_hz') or row.get('effective_bandwidth')
         if bw is not None and float(bw) < min_bw_hz:
             continue
@@ -928,30 +1032,57 @@ def iter_alania_captions(
         if not text:
             continue
 
-        resolved = audio_lookup(utt_id, row)
-        if resolved is None:
+        if audio_lookup is not None:
+            resolved = audio_lookup(utt_id, row)
+            if resolved is None:
+                continue
+            audio, sr = resolved
+            yield _build_alania_caption_clip(utt_id, row, audio, sr)
+            yielded += 1
+        elif row.get('audio') is not None:
+            audio, sr = _extract_audio_field(row['audio'], 16000)
+            yield _build_alania_caption_clip(utt_id, row, audio, sr)
+            yielded += 1
+        else:
+            # Captions-only metadata row: stage for lazy join against espnet/yodas3
+            pending_by_id[utt_id] = (utt_id, row)
+            # Also index alternative id key if distinct (e.g. utt_id vs audio_id)
+            alt_id = row.get('audio_id') or row.get('id')
+            if alt_id and str(alt_id) != utt_id:
+                pending_by_id.setdefault(str(alt_id), (utt_id, row))
+
+    if not pending_by_id or (limit is not None and yielded >= limit):
+        return
+
+    y_stream = _stream_yodas3_tr(configs=yodas_configs) if yodas_rows is None else yodas_rows
+    matched_utts: set[str] = set()
+    for y_row in y_stream:
+        if (limit is not None and yielded >= limit) or not pending_by_id:
+            break
+        if y_row.get('audio') is None:
             continue
-        audio, sr = resolved
-        meta = {
-            k: row[k]
-            for k in (
-                'bandwidth', 'bw_hz', 'noise', 'noise_level', 'reverberation',
-                'environment', 'acoustics', 'speaking_rate', 'pace', 'pitch',
-                'pitch_level', 'gender', 'caption', 'snr', 'snr_db',
-            )
-            if k in row and row[k] is not None
-        }
-        yield RawClip(
-            key=f'alania_captions:{utt_id}',
-            audio=audio,
-            sr=sr,
-            text=text,
-            source='alania_captions',
-            licence=str(row.get('license') or row.get('licence') or SOURCES['alania_captions']['licence']),
-            kind='real',
-            speaker=MALE if row.get('gender') == 'male' else FEMALE if row.get('gender') == 'female' else None,
-            meta=meta,
-        )
+        cand_ids = [
+            str(y_row[k]) for k in ('utt_id', 'audio_id', 'id')
+            if y_row.get(k) is not None
+        ]
+        hit = None
+        for cid in cand_ids:
+            if cid in pending_by_id:
+                hit = pending_by_id.pop(cid)
+                break
+        if hit is None:
+            continue
+        utt_id, cap_row = hit
+        if utt_id in matched_utts:
+            continue
+        matched_utts.add(utt_id)
+        # Remove any alias key pointing to the same caption row
+        for k in ('utt_id', 'audio_id', 'id'):
+            alias = cap_row.get(k)
+            if alias is not None:
+                pending_by_id.pop(str(alias), None)
+        audio, sr = _extract_audio_field(y_row['audio'], 16000)
+        yield _build_alania_caption_clip(utt_id, cap_row, audio, sr)
         yielded += 1
 
 
@@ -1736,11 +1867,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument('--min_bw', type=float, default=0.0)
     ap.add_argument('--tts_threshold', type=float, default=0.5)
     ap.add_argument('--cache_dir', default=None, help='Local cache directory for benchmark LeakCheck JSONLs')
+    ap.add_argument('--val_texts', nargs='*', default=[], help='Extra validation/held-out text files (.jsonl/.json/.txt) for LeakCheck')
     ap.add_argument('--device', default='cpu')
     ap.add_argument('--per_shard', type=int, default=2000)
     a = ap.parse_args(argv)
 
-    leak = build_leak_check(cache_dir=a.cache_dir)
+    extra_val = load_val_texts(a.val_texts) if a.val_texts else ()
+    leak = build_leak_check(val_texts=extra_val, cache_dir=a.cache_dir, include_held_out=True)
     needs_det = SOURCES[a.source]['needs_contamination_check']
     detector = TTSContaminationDetector(threshold=a.tts_threshold, device=a.device) if needs_det else None
 
