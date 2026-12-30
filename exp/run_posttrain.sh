@@ -27,7 +27,7 @@ for arm in $ARMS; do
   CK=$V3; [ $arm = pause ] && CK=$SFT
   [ -f $E/pairs_$arm.json ] && [ -f $E/dpo_$arm/dpo_${arm}_hist.json ] && continue
   [ -f $E/pairs_${arm}_done ] || { python -u exp/make_pairs.py --ckpt $CK --texts $D/tokens/me_distill/train_*.jsonl \
-      --out $E/pairs_$arm.npy --n_text 1200 --takes 8 2>&1 | grep --line-buffered -E '0/|done|Error|Traceback' && touch $E/pairs_${arm}_done; }
+      --out $E/pairs_$arm.npy --n_text 1200 --takes 8 --batch 48 2>&1 | grep --line-buffered -E '0/|done|Error|Traceback' && touch $E/pairs_${arm}_done; }
   python -u exp/dpo.py --ckpt $CK --pairs $E/pairs_$arm.npy --out $E/dpo_$arm --name dpo_$arm --steps 150 --batch 8 \
       --beta 0.05 --lr 3e-6 --save 25,50,75,100,150 2>&1 | grep --line-buffered -E 'step [0-9]*0 |pairs|Error|Traceback'
 done
