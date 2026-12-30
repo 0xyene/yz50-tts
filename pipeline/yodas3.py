@@ -43,7 +43,7 @@ def get_range(url, a, b, tries=5):
             if k == tries - 1: raise
             time.sleep(2 ** (k + 1))
 
-def tar_index(url, chunk=1 << 20):
+def tar_index(url, chunk=128 << 10):
     # {member name: (data offset, size)}, by walking the 512-byte headers. One request reads up to `chunk` bytes, so the
     # small .json and PAX members that sit between two recordings cost no extra request
     out, off, buf, start = {}, 0, b'', 0
