@@ -3,6 +3,7 @@
 #   v3 comes from Hugging Face, the sentences from exp/data/posttrain_texts.jsonl, and every output in /content/posttrain
 #   is copied to the HF repo folder posttrain/ every 10 minutes and at the end (HF_TOKEN from Colab Secrets in the env).
 #   A rerun first pulls what is already on HF, so steps that finished are skipped.
+set -o pipefail
 R=oxyene/yz50-tts; E=/content/posttrain; mkdir -p $E
 cd /content/repo && git pull -q < /dev/null; git log --oneline -1
 pip -q install faster-whisper jiwer librosa nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*" 2>&1 | tail -1
