@@ -83,6 +83,10 @@ VARIANTS = {
     # round 4: the winning recipe at v1's size (12 x 768, ~99M) on all 356 h, checkpoint every 2,000 steps
     'big':         dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon',
                         n_layer=12, n_embd=768, n_head=12, data_files=100, steps=30000, lr=6e-4, min_lr=6e-5, warmup=1000, n_evals=15),
+    # round 5: big, continued on Alania + about 130 h of real YODAS3 speech that pauses like people (exp/queue/job_pretrain.sh)
+    'big_nat':     dict(mlp='swiglu', norm='rms', pos='rope', qk_norm=True, bias=False, text_drop=0.1, opt='muon',
+                        n_layer=12, n_embd=768, n_head=12, data_files=10 ** 6, steps=8000, lr=2e-4, min_lr=2e-5, warmup=200,
+                        n_evals=16, save_every=2000, init='/content/in/big.pt'),
 }
 
 def get_cfg(name, **over):
