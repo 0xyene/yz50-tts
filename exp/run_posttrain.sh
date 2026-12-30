@@ -12,26 +12,26 @@ pip -q install faster-whisper jiwer librosa nvidia-cublas-cu12 "nvidia-cudnn-cu1
 mkdir -p /content/data; [ -d /content/data/alania ] || cp -r $D/tokens/alania /content/data/
 V3=$D/experiments/voice3d/tts_v3_voice_distill_step00900_a0.6_cfg1.5.pt
 
-# 1
-for s in me_distill me_distill_slow; do
+# 1 (only with PAUSE=1: a recheck found clones with commas already pause like Alperen, 1.60 vs 1.47 per inner mark)
+[ "$PAUSE" = 1 ] && for s in me_distill me_distill_slow; do
   [ -f $D/tokens/paused_$s/report.json ] || python -u -m exp.pause_data --src $D/tokens/$s/train_*.npz --out $D/tokens/paused_$s \
      --keep_all --max 100000 2>&1 | grep --line-buffered -E '"seen": [0-9]*000,|done|Error|Traceback'
 done
 # 2
-ls $E/voice/tts_v3_*.pt >/dev/null 2>&1 || python -u exp/voice_lab.py --pre $D/experiments/big/big.pt --me_read $D/tokens/me_read \
+[ "$PAUSE" = 1 ] && { ls $E/voice/tts_v3_*.pt >/dev/null 2>&1 || python -u exp/voice_lab.py --pre $D/experiments/big/big.pt --me_read $D/tokens/me_read \
   --distill $D/tokens/paused_me_distill,$D/tokens/paused_me_distill_slow --out $E/voice --no_clean --steps 900 \
-  --steps_to_try 600 900 --alphas 0.6 0.8 --cfgs 1.5 2>&1 | grep --line-buffered -E 'winner|held-out|WER|Error|Traceback'
-SFT=$(ls $E/voice/tts_v3_*.pt | head -1); echo "pause fine-tune: $SFT"
+  --steps_to_try 600 900 --alphas 0.6 0.8 --cfgs 1.5 2>&1 | grep --line-buffered -E 'winner|held-out|WER|Error|Traceback'; }
+SFT=$(ls $E/voice/tts_v3_*.pt 2>/dev/null | head -1); ARMS=shipped; [ -n "$SFT" ] && ARMS="shipped pause"; echo "arms: $ARMS"
 # 3 + 4
-for arm in shipped pause; do
+for arm in $ARMS; do
   CK=$V3; [ $arm = pause ] && CK=$SFT
   [ -f $E/pairs_$arm.json ] && [ -f $E/dpo_$arm/dpo_${arm}_hist.json ] && continue
   [ -f $E/pairs_${arm}_done ] || { python -u exp/make_pairs.py --ckpt $CK --texts $D/tokens/me_distill/train_*.jsonl \
-      --out $E/pairs_$arm.npy --n_text 800 --takes 8 2>&1 | grep --line-buffered -E '0/|done|Error|Traceback' && touch $E/pairs_${arm}_done; }
+      --out $E/pairs_$arm.npy --n_text 1200 --takes 8 2>&1 | grep --line-buffered -E '0/|done|Error|Traceback' && touch $E/pairs_${arm}_done; }
   python -u exp/dpo.py --ckpt $CK --pairs $E/pairs_$arm.npy --out $E/dpo_$arm --name dpo_$arm --steps 150 --batch 8 \
       --beta 0.05 --lr 3e-6 --save 25,50,75,100,150 2>&1 | grep --line-buffered -E 'step [0-9]*0 |pairs|Error|Traceback'
 done
 # 5
-python -u exp/eval_nat.py --ckpts $V3 $SFT $E/dpo_shipped/*.pt $E/dpo_pause/*.pt --out $E/eval --n_sent 150 2>&1 \
+python -u exp/eval_nat.py --ckpts $V3 $SFT $E/dpo_shipped/*.pt $(ls $E/dpo_pause/*.pt 2>/dev/null) --out $E/eval --n_sent 150 2>&1 \
   | grep --line-buffered -E 'WER|Error|Traceback'
 echo ALL DONE
