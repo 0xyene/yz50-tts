@@ -1,7 +1,8 @@
 #!/bin/bash
 # Same post-training run as exp/run_posttrain.sh (shipped arm only) but with no Google Drive mount:
 #   v3 comes from Hugging Face, the sentences from exp/data/posttrain_texts.jsonl, and every output in /content/posttrain
-#   is copied to the HF repo folder posttrain/ every 10 minutes and at the end (HF_TOKEN from Colab Secrets in the env).
+#   is copied to the HF repo folder posttrain/ every 10 minutes and at the end only with HF_WRITE=1 (needs a write HF_TOKEN;
+#   the Colab Secrets token is read-only). Without it the results stay on the runtime: show them with exp/show_eval.py.
 #   A rerun first pulls what is already on HF, so steps that finished are skipped.
 set -o pipefail
 R=oxyene/yz50-tts; E=/content/posttrain; mkdir -p $E
@@ -19,13 +20,13 @@ upload_folder(repo_id='$R', folder_path='$E', path_in_repo='posttrain', commit_m
 print('synced to HF')
 PY
 }
-( while sleep 600; do sync_up >/dev/null 2>&1; done ) & SYNC=$!
+SYNC=$$; [ "$HF_WRITE" = 1 ] && { ( while sleep 600; do sync_up >/dev/null 2>&1; done ) & SYNC=$!; }
 arm=shipped
 [ -f $E/pairs_${arm}_done ] || { python -u exp/make_pairs.py --ckpt $V3 --texts exp/data/posttrain_texts.jsonl \
     --out $E/pairs_$arm.npy --n_text 1200 --takes 8 --batch 48 2>&1 | grep --line-buffered -E '0/|done|Error|Traceback' && touch $E/pairs_${arm}_done; }
-[ -f $E/pairs_${arm}_done ] || { echo "no pairs, stopping"; kill $SYNC; exit 1; }
+[ -f $E/pairs_${arm}_done ] || { echo "no pairs, stopping"; [ "$HF_WRITE" = 1 ] && kill $SYNC; exit 1; }
 [ -f $E/dpo_$arm/dpo_${arm}_hist.json ] || python -u exp/dpo.py --ckpt $V3 --pairs $E/pairs_$arm.npy --out $E/dpo_$arm --name dpo_$arm \
     --steps 150 --batch 8 --beta 0.05 --lr 3e-6 --save 25,50,75,100,150 2>&1 | grep --line-buffered -E 'step [0-9]*0 |pairs|Error|Traceback'
 python -u exp/eval_nat.py --ckpts $V3 $E/dpo_$arm/*.pt --out $E/eval --n_sent 150 2>&1 | grep --line-buffered -E 'WER|Error|Traceback'
-kill $SYNC; sync_up
+[ "$HF_WRITE" = 1 ] && { kill $SYNC; sync_up; }
 echo ALL DONE
