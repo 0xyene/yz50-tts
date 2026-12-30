@@ -8,7 +8,7 @@
 #
 # Licences: YODAS audio and the transcripts CC BY 3.0/4.0 (uploaders' marking); captions and measurements CC BY 4.0,
 # PatientDesk AI. Not for cloning any of these speakers: they are pretraining voices only.
-import os, io, json, time, subprocess, tarfile, tempfile, argparse, threading, itertools, collections, urllib.request
+import os, io, json, time, subprocess, tarfile, tempfile, argparse, itertools, collections, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from pipeline.core import SR, TAGS
@@ -106,11 +106,9 @@ def pairs(sel, folder, done=frozenset(), ahead=4, log=print):
     sel = sel[~sel.segment_id.map(lambda s: f'yodas3:{s}' in done)]
     jobs = [(sh, yid, g) for sh, a in sel.groupby('yodas_shard', sort=True) for yid, g in a.groupby('yodas_id', sort=False)]
     log(f'{len(sel)} segments, {sel.duration.sum() / 3600:.1f} h, in {len(jobs)} recordings from {sel.yodas_shard.nunique()} tar files')
-    lock, indexes = threading.Lock(), {}
-    def index(sh):
-        with lock:
-            if sh not in indexes: indexes[sh] = shard_index(sh, folder)
-            return indexes[sh]
+    shards = sorted({sh for sh, _, _ in jobs})
+    with ThreadPoolExecutor(16) as ex: indexes = dict(zip(shards, ex.map(lambda sh: shard_index(sh, folder), shards)))   # ~4 min per tar if not shipped
+    index = indexes.__getitem__
     def fetch(job):
         sh, yid, g = job
         try: return job, segments(sh, yid, index(sh), list(zip(g.start, g.end)))
