@@ -718,7 +718,7 @@ def train(a, log):
             f'({clips.lens[clips.real_train_ids].sum() / fps / 3600:.1f} h), {len(clips.real_val_ids)} val')
 
     shape = {} if feat_kind != 'audiovae2' else dict(feat=a.feat)
-    shape.update({k: getattr(a, k) for k in ('patch', 'ctc_upsample') if getattr(a, k) is not None})
+    shape.update({k: getattr(a, k) for k in ('patch', 'ctc_upsample', 'stop_pos_weight') if getattr(a, k) is not None})
     cfg = V.get_config(kind, a.preset, **shape, shortcut=a.shortcut, use_mas=a.use_mas, canon=a.canon, mhc_lanes=a.mhc_lanes, ctc_weight=a.ctc_weight, input_noise=a.input_noise,
                        backbone_text_drop=a.backbone_text_drop, flow_repeats=a.flow_repeats,
                        **({} if a.cond_drop is None else dict(cond_drop=a.cond_drop)))
@@ -912,6 +912,7 @@ def parse_args(argv=None):
     ap.add_argument('--cond_drop', type=float, default=None, help="guidance dropout of the model's own condition (default 0.1)")
     ap.add_argument('--flow_repeats', type=int, default=1, help='ar_flow: noise draws of the flow head per patch and step')
     ap.add_argument('--input_noise', type=float, default=0.0, help='ar_flow: noise on the teacher-forced Mel patches')
+    ap.add_argument('--stop_pos_weight', type=float, default=None, help='ar_flow: BCE positive weight on last-patch stop head (default 10.0; try 4-5 for 12.5 Hz AudioVAE2 patch=2)')
     ap.add_argument('--log_every', type=int, default=100); ap.add_argument('--eval_every', type=int, default=1000)
     ap.add_argument('--save_every', type=int, default=0, help='save compact bf16 EMA milestone checkpoint to <out>/ckpts/ every N steps (0 = off)')
     ap.add_argument('--eval_wer_every', type=int, default=0, help='speak and judge pick25 every N steps (0 = off)')
@@ -946,8 +947,8 @@ def parse_args(argv=None):
         ap.error('without --cond_drop or --backbone_text_drop no unconditional model is trained: use --cfg_scale 1')
     if not is_mel(a.model) and (a.feat != 'mel' or a.shortcut or a.n_steps):
         ap.error('--feat, --shortcut and --n_steps are for the flow models')
-    if a.model != 'ar_flow' and (a.patch or a.ctc_upsample):
-        ap.error('--patch and --ctc_upsample are for ar_flow')
+    if a.model != 'ar_flow' and (a.patch or a.ctc_upsample or a.stop_pos_weight is not None):
+        ap.error('--patch, --ctc_upsample and --stop_pos_weight are for ar_flow')
     if a.use_mas and a.model != 'f5_flow':
         ap.error('--use_mas is for f5_flow')
     if any(v is not None and v < 1 for v in (a.patch, a.ctc_upsample, a.n_steps)):

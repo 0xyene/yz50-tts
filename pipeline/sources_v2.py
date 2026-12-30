@@ -56,14 +56,14 @@ DEFAULT_REAL_SUBWEIGHTS: Dict[str, float] = {
 SOURCES: Dict[str, Dict[str, Any]] = {
     'alania_captions': {
         'repo': 'cloud0day3/alania-speech-captions-tr',
-        'audio_repo': 'espnet/yodas3',
+        'audio_repo': 'espnet/yodas3.1',
         'licence': 'CC-BY-3.0',
         'kind': 'real',
-        'sample_rate': 16000,
+        'sample_rate': 24000,
         'needs_contamination_check': True,
         'studio': False,
-        'hours_approx': 2398,
-        'description': 'Alania speech captions joined with YODAS3 real Turkish speech',
+        'hours_approx': 385,
+        'description': 'Alania speech captions joined with YODAS3.1 real Turkish speech via byte-range tar index',
     },
     'freya_yodas': {
         'repo': 'freyavoice/yz50-yodas-tr-1000h',
@@ -114,6 +114,16 @@ SOURCES: Dict[str, Dict[str, Any]] = {
         'studio': True,
         'hours_approx': 3411,
         'description': 'Alania synthetic Turkish speech corpus (shard-selectable)',
+    },
+    'omnivoice_tr': {
+        'repo': 'SynDataLab-EN/omnivoice-tr',
+        'licence': 'CC-BY-4.0',
+        'kind': 'real',
+        'sample_rate': 24000,
+        'needs_contamination_check': False,
+        'studio': True,
+        'hours_approx': 61,
+        'description': 'Conversational Turkish with hesitations, sighs, and natural pauses (~1.0/sent)',
     },
 }
 
@@ -995,22 +1005,63 @@ def iter_alania_captions(
     yodas_rows: Optional[Iterable[Dict[str, Any]]] = None,
     audio_lookup: Optional[Callable[[str, Dict[str, Any]], Optional[Tuple[Union[np.ndarray, bytes], int]]]] = None,
     yodas_configs: Sequence[str] = ('tr000', 'tr100'),
+    yodas3_tier: str = 'clean',
+    yodas3_cache_dir: Optional[str] = None,
+    done_keys: Optional[set[str]] = None,
     min_bw_hz: float = 16000.0,
     min_snr_meta: Optional[float] = None,
     allowed_noise: Sequence[str] = ('very clean', 'clean', 'almost no noise', 'low', 'slightly noisy'),
     limit: Optional[int] = None,
 ) -> Iterator[RawClip]:
-    """Stream `cloud0day3/alania-speech-captions-tr` joined with `espnet/yodas3`.
+    """Stream `cloud0day3/alania-speech-captions-tr` joined with `espnet/yodas3.1`.
 
     Filters `bandwidth >= min_bw_hz` (default 16000 Hz) and clean/low-noise captions,
     carrying caption metadata for `<studio>`/`<wild>`, pace, pause, and pitch tags.
 
     Audio resolution order:
-      1. If `audio_lookup` is provided, calls `audio_lookup(utt_id, row)`.
-      2. Else if a caption row already contains `'audio'`, uses it directly.
-      3. Else indexes filtered captions by `utt_id`/`audio_id`/`id` and joins them
-         lazily against `yodas_rows` (or streamed `espnet/yodas3` Turkish shards).
+      1. In live CLI mode (`captions_rows is None` and `yodas_rows is None` and `audio_lookup is None`),
+         delegates to `pipeline.yodas3` using the shipped `pipeline/data/yodas3_tr_index.json.gz`
+         byte-offset tar map (fetches only needed HTTP byte ranges from `espnet/yodas3.1`).
+      2. If `audio_lookup` is provided, calls `audio_lookup(utt_id, row)`.
+      3. Else if a caption row already contains `'audio'`, uses it directly.
+      4. Else indexes filtered captions by `utt_id`/`audio_id`/`id` and joins them
+         lazily against `yodas_rows` (or streamed `espnet/yodas3.1` Turkish shards).
     """
+    if captions_rows is None and yodas_rows is None and audio_lookup is None:
+        from pipeline import yodas3 as y3
+        tbl = y3.captions(cache=yodas3_cache_dir)
+        sel = y3.select(tbl, tier=yodas3_tier)
+        if min_bw_hz > 0 and 'bandwidth_hz' in sel.columns:
+            sel = sel[sel['bandwidth_hz'] >= min_bw_hz]
+        if min_snr_meta is not None and 'snr_estimate_db' in sel.columns:
+            sel = sel[sel['snr_estimate_db'] >= min_snr_meta]
+        # Map done keys from alania_captions:<id> to yodas3:<id> so resume skips already-fetched recordings
+        y3_done = frozenset(
+            k.replace('alania_captions:', 'yodas3:', 1) if k.startswith('alania_captions:') else k
+            for k in (done_keys or ())
+        )
+        folder = yodas3_cache_dir or os.path.join('/tmp', 'yodas3_index_cache')
+        yielded = 0
+        for key, seg, text, tag, extra in y3.pairs(sel, folder, done=y3_done):
+            if limit is not None and yielded >= limit:
+                return
+            utt_id = key.split(':', 1)[1] if ':' in key else key
+            meta = dict(extra or {})
+            meta.setdefault('environment', 'wild')
+            yield RawClip(
+                key=f'alania_captions:{utt_id}',
+                audio=np.asarray(seg, dtype=np.float32),
+                sr=SR,
+                text=str(text or '').strip(),
+                source='alania_captions',
+                licence=SOURCES['alania_captions']['licence'],
+                kind='real',
+                speaker=tag,
+                meta=meta,
+            )
+            yielded += 1
+        return
+
     if captions_rows is None:
         from datasets import load_dataset
         captions_rows = load_dataset(SOURCES['alania_captions']['repo'], split='train', streaming=True)
@@ -1294,6 +1345,48 @@ def iter_alania_synth(
                 'voice_id': row.get('voice_id'),
                 'utmos': row.get('qc_utmos'),
             },
+        )
+        yielded += 1
+
+
+def iter_omnivoice_tr(
+    *,
+    rows: Optional[Iterable[Dict[str, Any]]] = None,
+    split: str = 'train',
+    strip_tags: bool = True,
+    limit: Optional[int] = None,
+) -> Iterator[RawClip]:
+    """Stream `SynDataLab-EN/omnivoice-tr` (~61h CC-BY-4.0 conversational w/ hesitations & sighs)."""
+    if rows is None:
+        from datasets import load_dataset
+        rows = load_dataset(SOURCES['omnivoice_tr']['repo'], split=split, streaming=True)
+    yielded = 0
+    for idx, row in enumerate(rows):
+        if limit is not None and yielded >= limit:
+            break
+        raw_text = str(row.get('text') or row.get('text_spoken') or row.get('transcript') or '').strip()
+        if not raw_text or row.get('audio') is None:
+            continue
+        bracket_tags = re.findall(r'\[([^\]]+)\]', raw_text)
+        text = re.sub(r'\s*\[[^\]]+\]\s*', ' ', raw_text).strip() if strip_tags else raw_text
+        if not text:
+            continue
+        audio, sr = _extract_audio_field(row['audio'], 24000)
+        uid = str(row.get('id') or idx)
+        meta: Dict[str, Any] = {'is_studio': True, 'environment': 'studio'}
+        if bracket_tags:
+            meta['style'] = bracket_tags[0].strip().lower()
+            meta['raw_tags'] = bracket_tags
+        yield RawClip(
+            key=f'omnivoice_tr:{uid}',
+            audio=audio,
+            sr=sr,
+            text=text,
+            source='omnivoice_tr',
+            licence=str(row.get('license') or row.get('licence') or SOURCES['omnivoice_tr']['licence']),
+            kind='real',
+            speaker=MALE if row.get('gender') == 'male' else FEMALE if row.get('gender') == 'female' else None,
+            meta=meta,
         )
         yielded += 1
 
@@ -1880,19 +1973,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     min_bw = a.min_bw if a.min_bw > 0 else (16000.0 if a.source == 'alania_captions' else 0.0)
     cfg = PrepConfig(edge_pad_ms=a.edge_pad_ms, min_snr_db=a.min_snr, min_bw_hz=min_bw)
 
-    if a.source == 'alania_captions':
-        stream = iter_alania_captions(min_bw_hz=min_bw)
-    elif a.source == 'freya_yodas':
-        stream = iter_freya_yodas()
-    elif a.source == 'antalia_voice':
-        stream = iter_antalia_voice()
-    elif a.source == 'emotional_tr':
-        stream = iter_emotional_tr()
-    elif a.source == 'tsc_clean':
-        stream = iter_tsc_clean()
-    else:
-        stream = iter_alania_synth(shards=range(a.shards[0], a.shards[1]))
-
     builder = V4ShardBuilder(
         a.out,
         feat=a.feat,
@@ -1901,6 +1981,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         device=a.device,
         per_shard=a.per_shard,
     )
+
+    if a.source == 'alania_captions':
+        stream = iter_alania_captions(min_bw_hz=min_bw, yodas3_cache_dir=a.cache_dir, done_keys=builder.done)
+    elif a.source == 'freya_yodas':
+        stream = iter_freya_yodas()
+    elif a.source == 'antalia_voice':
+        stream = iter_antalia_voice()
+    elif a.source == 'emotional_tr':
+        stream = iter_emotional_tr()
+    elif a.source == 'omnivoice_tr':
+        stream = iter_omnivoice_tr()
+    elif a.source == 'tsc_clean':
+        stream = iter_tsc_clean()
+    else:
+        stream = iter_alania_synth(shards=range(a.shards[0], a.shards[1]))
+
     summary = builder.ingest_clips(stream, cfg, leak, detector=detector, max_hours=a.hours)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 

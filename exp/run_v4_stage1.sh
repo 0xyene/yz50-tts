@@ -22,6 +22,9 @@
 #                 mHC-4, text guidance through the whole backbone, 4 noise draws, CTC 0.1, shortcut flow -> 8 sampling steps
 # ar_vae2_real    ar_vae2_frontier on 85% Alania + 15% real studio speech with natural pauses (antalia-voice-corpus)
 # f5_mas_shortcut  F5AlignedFlowTTS on AudioVAE2 latents with durations from monotonic alignment search and shortcut flow (8 steps)
+# f5_mas_pure     F5AlignedFlowTTS on AudioVAE2 + MAS with pure flow matching (no premature shortcut, 16 Euler steps; fixes 2.50 UTMOS)
+# ar_vae2_fixed   ARFlowTTS on AudioVAE2 with rescaled stop_pos_weight=5.0 + pure flow matching (16 steps; fixes 10.4% WER / 26.3 cps)
+# Optional REAL_SHARDS_DIR (e.g. Drive cache_v4_audiovae2/alania_captions) + REAL_FRAC (default 0.35) mixes real speech into *_pure/*_fixed.
 # The three AudioVAE2 runs share one more feature cache, $CACHE/audiovae2: the first of them downloads and encodes Alania again.
 #
 # Settings (environment, whole numbers): STEPS=4000 BATCH_SECONDS=320 (A100: 4000 x 320 s = 355 h ~ 5 epochs, letting
@@ -31,7 +34,7 @@
 # again after a lost session: finished runs are skipped, a stopped one goes on from its last eval.
 set -uo pipefail
 
-ALL="ar_base ar_normuon ar_ctc ar_canon ar_mhc4 ar_dual_cfg_r4 f5_flow dual_ar_mimi16 ar_real_mix ar_vae2_frontier ar_vae2_real f5_mas_shortcut"
+ALL="ar_base ar_normuon ar_ctc ar_canon ar_mhc4 ar_dual_cfg_r4 f5_flow dual_ar_mimi16 ar_real_mix ar_vae2_frontier ar_vae2_real f5_mas_shortcut f5_mas_pure ar_vae2_fixed"
 D=${DRIVE_DIR:-/content/drive/MyDrive/yz50-demo-day}
 OUT=${OUT:-$D/experiments/v4_stage1}
 CACHE=${CACHE:-/content/cache_v4}
@@ -95,6 +98,11 @@ train() {      # train RUN MODEL OPTIMISER [extra flags]
 
 AR="--input_noise 0.05"
 VAE_AR="--feat audiovae2 --patch 2 --ctc_upsample 2 --canon --mhc_lanes 4 --backbone_text_drop 0.1 --cond_drop 0.0 --flow_repeats 4 --ctc_weight 0.1 --shortcut --n_steps 8"
+VAE_AR_FIXED="--feat audiovae2 --patch 2 --ctc_upsample 2 --stop_pos_weight 5.0 --canon --mhc_lanes 4 --backbone_text_drop 0.1 --cond_drop 0.0 --flow_repeats 4 --ctc_weight 0.1 --n_steps 16"
+REAL_OPT=()
+if [ -n "${REAL_SHARDS_DIR:-}" ]; then
+  REAL_OPT=(--issai_dir "$REAL_SHARDS_DIR" --real_frac "${REAL_FRAC:-0.35}")
+fi
 FAILED=''
 for x in $TODO; do
   echo "== $x $(date '+%H:%M')"
@@ -111,6 +119,8 @@ for x in $TODO; do
     ar_vae2_frontier) train $x ar_flow normuon $AR $VAE_AR ;;
     ar_vae2_real)   train $x ar_flow normuon $AR $VAE_AR --antalia_voice --real_frac 0.15 ;;
     f5_mas_shortcut) train $x f5_flow normuon --feat audiovae2 --use_mas --shortcut --n_steps 8 --canon --ctc_weight 0.05 ;;
+    f5_mas_pure)    train $x f5_flow normuon --feat audiovae2 --use_mas --n_steps 16 --canon --ctc_weight 0.05 ${REAL_OPT[@]+"${REAL_OPT[@]}"} ;;
+    ar_vae2_fixed)  train $x ar_flow normuon $AR $VAE_AR_FIXED ${REAL_OPT[@]+"${REAL_OPT[@]}"} ;;
   esac || { echo "!! $x failed, see its console log in $OUT"; FAILED="$FAILED $x"; }
 done
 

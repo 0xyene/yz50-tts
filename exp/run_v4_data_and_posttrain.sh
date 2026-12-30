@@ -46,6 +46,7 @@ ALANIA_HOURS="${ALANIA_HOURS:-90}"
 CAPTIONS_HOURS="${CAPTIONS_HOURS:-27}"
 FREYA_YODAS_HOURS="${FREYA_YODAS_HOURS:-15}"
 EMOTIONAL_HOURS="${EMOTIONAL_HOURS:-7.5}"
+OMNIVOICE_HOURS="${OMNIVOICE_HOURS:-10}"
 TSC_HOURS="${TSC_HOURS:-6}"
 ANTALIA_HOURS="${ANTALIA_HOURS:-4.5}"
 EDGE_PAD_MS="${EDGE_PAD_MS:-80}"
@@ -82,7 +83,7 @@ RFT_CKPT="${RFT_CKPT:-$OUT/rft/stage4_rft.pt}"
 ROLLOUT_MANIFEST="${ROLLOUT_MANIFEST:-$OUT/rollouts.jsonl}"
 PREF_MANIFEST="${PREF_MANIFEST:-$OUT/preferences.jsonl}"
 REPLAY_DATA="${REPLAY_DATA:-$CACHE/alania_synth}"
-EXPRESSIVE_DATA="${EXPRESSIVE_DATA:-$CACHE/antalia_voice $CACHE/alania_captions $CACHE/emotional_tr}"
+EXPRESSIVE_DATA="${EXPRESSIVE_DATA:-$CACHE/antalia_voice $CACHE/alania_captions $CACHE/emotional_tr $CACHE/omnivoice_tr}"
 TARGET_VOICE_DATA="${TARGET_VOICE_DATA:-$DISTILL_OUT/audiovae2}"
 VAL_DATA="${VAL_DATA:-}"
 USE_LORA="${USE_LORA:-0}"
@@ -205,6 +206,9 @@ stage_data_cache() {
     --cache_dir "$LEAK_CACHE" --device "$DEVICE" || return $?
   run "$log" python3 -u -m pipeline.sources_v2 --source emotional_tr --out "$CACHE/emotional_tr" \
     --feat "$FEAT" --fmt "$FMT" --hours "$EMOTIONAL_HOURS" --edge_pad_ms "$EDGE_PAD_MS" \
+    --min_snr "$MIN_SNR" --cache_dir "$LEAK_CACHE" --device "$DEVICE" || return $?
+  run "$log" python3 -u -m pipeline.sources_v2 --source omnivoice_tr --out "$CACHE/omnivoice_tr" \
+    --feat "$FEAT" --fmt "$FMT" --hours "$OMNIVOICE_HOURS" --edge_pad_ms "$EDGE_PAD_MS" \
     --min_snr "$MIN_SNR" --cache_dir "$LEAK_CACHE" --device "$DEVICE" || return $?
   run "$log" python3 -u -m pipeline.sources_v2 --source tsc_clean --out "$CACHE/tsc_clean" \
     --feat "$FEAT" --fmt "$FMT" --hours "$TSC_HOURS" --edge_pad_ms "$EDGE_PAD_MS" \
