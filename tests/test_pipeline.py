@@ -169,3 +169,20 @@ def test_alania_files(tmp_path, monkeypatch):
         seen.append((i, [k for k, *_ in S.alania_rows(p)]))
     assert seen == [(5, ['alania:5-a']), (7, ['alania:7-a']), (9, ['alania:9-a'])] and not os.path.exists(p)
     assert [k for k, *_ in S.alania_pairs([1])] == ['alania:1-a']
+
+def test_yodas3_tar_index(tmp_path, monkeypatch):
+    # the remote tar is read by byte ranges: names (also long PAX ones), offsets and sizes must match tarfile's own
+    from pipeline import yodas3 as Y
+    p = tmp_path / 'a.tar'
+    with tarfile.open(p, 'w', format=tarfile.PAX_FORMAT) as t:
+        for n, size in [('x' * 120 + '.json', 700), ('abc.webm', 3000), ('d' * 40 + '.webm', 10)]:
+            i = tarfile.TarInfo(n); i.size = size; i.mtime = 1.5; t.addfile(i, io.BytesIO(os.urandom(size)))
+    raw = p.read_bytes()
+    monkeypatch.setattr(Y, 'get_range', lambda url, a, b: raw[a:b + 1])
+    want = {m.name: (m.offset_data, m.size) for m in tarfile.open(p)}
+    assert Y.tar_index('u', chunk=1024) == want and Y.tar_index('u', chunk=1 << 20) == want
+
+def test_writer_records_pauses(tmp_path):
+    x = np.concatenate([voice(1), quiet(.4), voice(1), quiet(.4), voice(1)])
+    w = Writer(str(tmp_path / 'o'), FakeMimi()); w.add('k', x, 'bir iki üç', MALE); w.flush()
+    assert json.loads(open(f'{tmp_path}/o/train_00000.jsonl').readline())['pauses'] == 2

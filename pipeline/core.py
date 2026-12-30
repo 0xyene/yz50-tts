@@ -185,6 +185,16 @@ def gender_tag(x):
     if f is None or 160 <= f <= 175: return None, f              # unclear: the caller drops the clip
     return (MALE if f < 160 else FEMALE), f
 
+def pauses(x):
+    # -> (pauses, seconds from first to last loud frame). A pause is a run of >= 150 ms below 10% of the loudest frame,
+    # as pace() in exp/naturalness.py counts them
+    f = np.lib.stride_tricks.sliding_window_view(np.pad(np.asarray(x, np.float32), 512, mode='reflect'), 1024)[::240]
+    rms = np.sqrt((f.astype(np.float64) ** 2).mean(1)); on = np.where(rms > 0.1 * rms.max())[0]
+    if len(on) == 0: return 0, 0.0
+    d = np.diff(np.concatenate([[0], (rms[on[0]:on[-1] + 1] < 0.1 * rms.max()).astype(np.int8), [0]]))
+    return int(((np.where(d == -1)[0] - np.where(d == 1)[0]) >= 15).sum()), (on[-1] - on[0] + 1) * 0.01
+
+
 def clip_problem(x, text):
     d = len(x) / SR
     if not MIN_SECONDS <= d <= MAX_SECONDS: return 'length'
@@ -264,9 +274,10 @@ def read_shard(path):
 class Writer:
     # Clips collect in memory and land as train_00000.npz + train_00000.jsonl (one line per clip: source, scores).
     # Stop at any time and run again: clips in finished shards and rejected clips are skipped.
-    def __init__(s, out, mimi, per_shard=500, batch=32, group=32):
+    def __init__(s, out, mimi, per_shard=500, batch=32, group=None):
         os.makedirs(out, exist_ok=True)
-        s.out, s.mimi, s.per_shard, s.batch, s.group = out, mimi, per_shard, batch, group
+        s.out, s.mimi, s.per_shard, s.batch = out, mimi, per_shard, batch
+        s.group = group or (32 if device() == 'cuda' else 8)          # Mimi on a CPU needs about 10 GB for 32 clips of 16 s
         s.wait, s.buf, s.done, s.sources, s.new_sources = [], [], set(), set(), []
         s.clips, s.seconds, s.reasons = 0, 0.0, collections.Counter()
         shards = sorted(glob.glob(f'{out}/train_*.npz')); s.next = 0
@@ -284,6 +295,7 @@ class Writer:
             try: yield json.loads(l)
             except json.JSONDecodeError: pass
     def add(s, key, x, text, tag, **meta):
+        meta.setdefault('pauses', pauses(x)[0])                     # lets training pick clips that pause like people do
         s.wait.append((key, np.asarray(x, np.float32), text, tag, meta)); s.done.add(key)
         s.clips += 1; s.seconds += len(x) / SR
         if len(s.wait) >= s.batch: s._encode()

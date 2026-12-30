@@ -3,6 +3,8 @@
 #   python -m pipeline.scrape --source archive --out .../tokens/real_archive --hours 5     # archive.org, open licences only
 #   python -m pipeline.scrape --source rss --feeds https://.../feed.xml --out ...           # podcasts whose feed states an open licence
 #   python -m pipeline.scrape --source yodas --shards 0 2 --out ...                         # YODAS2: Creative Commons YouTube speech
+#   python -m pipeline.scrape --source yodas3 --out ...                                     # real YouTube speech with pauses, chosen by PatientDesk's measurements (pipeline/yodas3.py)
+#   python -m pipeline.scrape --source hf --repo atasoglu/turkish-emotional-speech-100h --text_col text_spoken --gender_col gender --out ...
 #   python -m pipeline.scrape --source issai --out ...                                      # ISSAI Turkish Speech Corpus (MIT, 218 h)
 #   python -m pipeline.scrape --source alania --shards 101 655 --out ...                    # the rest of the pretraining corpus
 #   python -m pipeline.scrape --source folder --path my_audio/ --tag me --out ...           # your own recordings
@@ -138,6 +140,35 @@ def alania_rows(path):
                   dict(voice=r['voice_id'], utmos=r['qc_utmos'], licence=r['license'])
 def alania_pairs(shards, config='cc-by'):
     for _, p in alania_files(shards, config): yield from alania_rows(p)
+def hf_files(repo, pattern, skip=()):
+    # (name, local path) of each parquet file of a Hugging Face dataset, the next one downloading while this one is used
+    import shutil
+    from huggingface_hub import HfFileSystem, hf_hub_download
+    from concurrent.futures import ThreadPoolExecutor
+    files = [f for f in sorted(f.split('/', 3)[3] for f in HfFileSystem().glob(f'datasets/{repo}/{pattern}')) if f not in skip]
+    tmp = tempfile.mkdtemp()
+    try:
+        with ThreadPoolExecutor(1) as ex:
+            get = lambda f: ex.submit(hf_hub_download, repo, f, repo_type='dataset', local_dir=tmp)
+            fut = get(files[0]) if files else None
+            for k, f in enumerate(files):
+                path = fut.result()
+                if k + 1 < len(files): fut = get(files[k + 1])
+                yield f, path
+                os.remove(path)
+    finally: shutil.rmtree(tmp, ignore_errors=True)
+
+def hf_rows(path, name, text='text', audio='audio', gender=None, licence='see the dataset card', strip_tags=False):
+    import pyarrow.parquet as pq
+    n = 0
+    for b in pq.ParquetFile(path).iter_batches(64, columns=[c for c in (text, audio, gender) if c]):
+        for row in b.to_pylist():
+            t = row[text] or ''
+            if strip_tags: t = ' '.join(re.sub(r'\[[^\]]*\]', ' ', t).split())          # "[sigh]": the sound stays, the tag goes
+            a = row[audio]
+            yield f'{name}:{n}', a['bytes'] if isinstance(a, dict) else a, t, TAGS.get(str(row.get(gender) or '').lower()) if gender else None, dict(licence=licence)
+            n += 1
+
 def issai_pairs():
     with hf_open('issai/Turkish_Speech_Corpus', 'ISSAI_TSC_218.tar.gz') as f: yield from tar_pairs(f, 'issai', 'MIT')
 def tar_pairs(f, prefix, licence):
@@ -225,7 +256,7 @@ def prep(job):
     text, why = spoken_text(text or '')
     x = None
     if not why:
-        x = trim(read_bytes(audio) if isinstance(audio, bytes) else audio())
+        x = trim(read_bytes(audio) if isinstance(audio, bytes) else audio if isinstance(audio, np.ndarray) else audio())
         if x is None: why = 'silence'
         else: x = level(x); tag, why = check(x, text, tag, gates)
     return key, x, text, tag, extra, why
@@ -244,7 +275,11 @@ def from_pairs(pairs, writer, gates, leak, hours=None, log=print, workers=1):
         import multiprocessing as mp
         pool = mp.get_context('fork').Pool(workers)
     try:
-        for n, (key, x, text, tag, extra, why) in enumerate(pool.imap(prep, jobs(), chunksize=8) if pool else map(prep, jobs())):
+        def results():
+            # Pool.imap would pull every job into memory at once: feed it a bounded batch at a time
+            it = jobs()
+            while batch := list(itertools.islice(it, 64 * workers)): yield from pool.imap(prep, batch, chunksize=8)
+        for n, (key, x, text, tag, extra, why) in enumerate(results() if pool else map(prep, jobs())):
             if hours and writer.seconds >= hours * 3600: break
             if not why and (gates['speaker'] or gates['mos']): tag, why = check(x, text, tag, gates)
             if why: writer.reject(key, why)
@@ -256,17 +291,21 @@ def from_pairs(pairs, writer, gates, leak, hours=None, log=print, workers=1):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('--source', required=True, choices=['archive', 'rss', 'yodas', 'issai', 'alania', 'folder']); ap.add_argument('--out', required=True)
+    ap.add_argument('--source', required=True, choices=['archive', 'rss', 'yodas', 'yodas3', 'issai', 'alania', 'hf', 'folder']); ap.add_argument('--out', required=True)
     ap.add_argument('--hours', type=float, help='stop after this many kept hours')
     ap.add_argument('--query', default='librivox OR audiobook OR podcast OR lecture', help='archive.org search words')
     ap.add_argument('--feeds', nargs='*', default=[]); ap.add_argument('--own', action='store_true', help='the feeds are yours')
     ap.add_argument('--shards', type=int, nargs=2, default=[0, 1], help='first and one past the last shard'); ap.add_argument('--lang', default='tr000')
     ap.add_argument('--path'); ap.add_argument('--tag', choices=list(TAGS))
     ap.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 1), help='processes that decode and check clips')
+    ap.add_argument('--repo', help='hf: dataset id'); ap.add_argument('--files', default='data/*.parquet', help='hf: parquet files, a glob')
+    ap.add_argument('--text_col', default='text'); ap.add_argument('--audio_col', default='audio'); ap.add_argument('--gender_col')
+    ap.add_argument('--licence', default='see the dataset card'); ap.add_argument('--strip_tags', action='store_true', help='hf: drop [tags] from the text')
+    ap.add_argument('--tier', default='clean', help='yodas3: clean (about 600 h) or wide')
     ap.add_argument('--config', default='cc-by', choices=['cc-by', 'cc-by-sa'], help='Alania licence folder')
     ap.add_argument('--min_snr', type=float, default=20.0); ap.add_argument('--min_mos', type=float, default=2.5); ap.add_argument('--no_mos', action='store_true')
     a = ap.parse_args()
-    clean = a.source == 'alania'                                 # already filtered by its authors, one voice per clip
+    clean = a.source in ('alania', 'yodas3', 'hf')                   # already checked by their makers (yodas3: noise, music, language, quality)
     per_shard = 5000 if clean else 500
     writer = Writer(a.out, Mimi(), per_shard)
     leak = LeakCheck(freya_sentences())
@@ -277,6 +316,15 @@ if __name__ == '__main__':
             from_pairs(alania_rows(p), writer, gates, leak, a.hours, workers=a.workers)
             if a.hours and writer.seconds >= a.hours * 3600: break
             writer.source_done(f'alania:{a.config}:{i}'); writer.flush(); print(f'file {i} done |', writer.summary(), flush=True)
+    elif a.source == 'hf':
+        for f, p in hf_files(a.repo, a.files, skip={s.split(':', 2)[2] for s in writer.sources if s.startswith(f'hf:{a.repo}:')}):
+            from_pairs(hf_rows(p, f'{a.repo}:{f}', a.text_col, a.audio_col, a.gender_col, a.licence, a.strip_tags), writer, gates, leak, a.hours, workers=a.workers)
+            if a.hours and writer.seconds >= a.hours * 3600: break
+            writer.source_done(f'hf:{a.repo}:{f}'); writer.flush(); print(f'{f} done |', writer.summary(), flush=True)
+    elif a.source == 'yodas3':
+        from pipeline import yodas3 as Y
+        sel = Y.select(Y.captions(f'{a.out}/captions'), a.tier)
+        from_pairs(Y.pairs(sel, f'{a.out}/index', writer.done), writer, gates, leak, a.hours, workers=a.workers)
     elif a.source == 'issai':
         from_pairs(issai_pairs(), writer, gates, leak, a.hours, workers=a.workers)
     else:
