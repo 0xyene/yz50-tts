@@ -4,7 +4,7 @@
 S=$1; R=$2; F=$3; C=${COLAB:-$HOME/.local/bin/colab}; T=$(mktemp -d)
 out=$(printf '%s\n' "!cd /content && rm -rf dl_parts && mkdir dl_parts && split -b 20m '$R' dl_parts/p_ && ls dl_parts && md5sum '$R'" \
       | $C exec -s "$S" --timeout 1800 2>&1)
-want=$(echo "$out" | grep -E '^[0-9a-f]{32} ' | cut -d' ' -f1); parts=$(echo "$out" | grep -E '^p_[a-z]+$')
+want=$(echo "$out" | grep -E '^[0-9a-f]{32} ' | cut -d' ' -f1); parts=$(echo "$out" | grep -oE '\bp_[a-z]+\b' | sort -u)
 [ -n "$want" ] && [ -n "$parts" ] || { echo "could not split $R: $out" | tail -3; exit 1; }
 for p in $parts; do
   for t in 1 2 3 4 5 6; do $C download -s "$S" "/content/dl_parts/$p" "$T/$p" </dev/null >/dev/null 2>&1 && [ -s "$T/$p" ] && break; sleep 5; done
