@@ -64,12 +64,40 @@ def references(clips, voice, folder, n=6, seconds=20.0):
         p = f'{folder}/ref_{k}.wav'; sf.write(p, np.concatenate(r[:-1]), SR); paths.append(p)
     return paths
 
+def natural_references(path, clips, folder, n=3, seconds=20.0, seed=0):
+    # references that pause like the speaker: VoxCPM2 copies the pausing of its reference. The tight references above join
+    # trimmed clips with 0.3 s of digital silence; these use recordings that pause inside themselves (2-5 pauses, <= 22.5
+    # characters/s; more than 5 is a list of digits), most pauses per second first, lightly trimmed so each joint is
+    # 0.6-1.0 s of the speaker's own room tone. Needs the raw recordings
+    # (--me folder with metadata.jsonl + wav); only ids in `clips` are used, so the validation recordings stay out.
+    # Tested on 12 sentences x 12 seeds against the tight ones: see data_lake/pauses/RESULTS.md
+    rng, keep, cand = np.random.default_rng(seed), {i for i, _, _ in clips}, []
+    for r in (json.loads(l) for l in open(f'{path}/metadata.jsonl', encoding='utf-8')):
+        if r['id'] not in keep or not os.path.exists(f"{path}/{r['id']}.wav"): continue
+        raw = load_audio(f"{path}/{r['id']}.wav")[int(0.15 * SR):]       # the first 0.15 s holds the key click
+        x = trim(raw)
+        if x is None: continue
+        k, span = pauses(x)
+        if 2 <= k <= 5 and len(norm_text(r['text'])) / span <= 22.5: cand.append((-k / span, r['id'], raw))
+    refs = [[] for _ in range(n)]; dur = [0.0] * n
+    for _, i, raw in sorted(cand, key=lambda c: c[:2]):
+        k = int(np.argmin(dur))
+        if dur[k] >= seconds: break
+        x = level(trim(raw, pad=float(rng.uniform(0.3, 0.5)))); refs[k].append(x); dur[k] += len(x) / SR
+    paths = []
+    for k, r in enumerate(refs):
+        if not r: continue
+        p = f'{folder}/ref_{k}.wav'; sf.write(p, np.concatenate(r), SR); paths.append(p)
+    return paths
+
 # ---------------------------------------------------------------- teachers: speak(text, reference file, seed) -> (audio, rate)
 def seed_all(n):
     import torch
     torch.manual_seed(n); np.random.seed(n)
 class VoxCPM2:
-    def __init__(s, lora=None, cfg=2.0, steps=10):
+    # style: "(...)" put in front of every text, VoxCPM2's controllable cloning; prompt: (wav, transcript) for continuation
+    # mode on top of the reference. Both off by default
+    def __init__(s, lora=None, cfg=2.0, steps=10, style='', prompt=None):
         import torch
         if not hasattr(torch.jit, 'script'): torch.jit.script = lambda f: f     # removed in new torch versions, voxcpm 2.0.3 still uses it
         from voxcpm import VoxCPM
@@ -78,10 +106,12 @@ class VoxCPM2:
             from voxcpm.model.voxcpm2 import LoRAConfig
             kw.update(lora_weights_path=lora, lora_config=LoRAConfig(**json.load(open(f'{lora}/lora_config.json'))['lora_config']))
         s.m = VoxCPM.from_pretrained('openbmb/VoxCPM2', load_denoiser=False, **kw); s.cfg, s.steps = cfg, steps
+        s.style, s.prompt = style, prompt
     def speak(s, text, ref, seed):
         # reference only, no transcript: the continuation mode skips words far more often (Alania-2 report: 21.9% against 1.7%)
         seed_all(seed)
-        return s.m.generate(text=text, reference_wav_path=ref, cfg_value=s.cfg, inference_timesteps=s.steps), s.m.tts_model.sample_rate
+        kw = dict(prompt_wav_path=s.prompt[0], prompt_text=s.prompt[1]) if s.prompt else {}
+        return s.m.generate(text=s.style + text, reference_wav_path=ref, cfg_value=s.cfg, inference_timesteps=s.steps, **kw), s.m.tts_model.sample_rate
 class XTTS:
     # needs `pip install coqui-tts` and COQUI_TOS_AGREED=1 (you accept the non-commercial Coqui licence)
     def __init__(s):
@@ -227,6 +257,10 @@ if __name__ == '__main__':
     ap.add_argument('--speed', type=float, default=1.0, help='0.87 slows VoxCPM2 to Alperen\'s pace (20.5 against 17.7 characters/s); needs pip install audiotsm')
     ap.add_argument('--after', metavar='DIR', help='skip the sentences an earlier run in DIR already tried, so a new --out holds only new ones')
     ap.add_argument('--prep_lora', metavar='VOXCPM2_FOLDER', help='only write the LoRA training files to --out and stop')
+    ap.add_argument('--refs', choices=['tight', 'natural'], default='tight',
+                    help='natural: references from recordings that pause, joined with real room tone (more pauses, see data_lake/pauses)')
+    ap.add_argument('--style', default='', help='VoxCPM2 instruction in front of every text, e.g. "(calm, natural pace with short pauses between phrases)"')
+    ap.add_argument('--cfg', type=float, default=2.0, help='VoxCPM2 guidance')
     a = ap.parse_args()
     mimi = Mimi()
     clips, val = load_me(a.me, mimi)
@@ -244,6 +278,6 @@ if __name__ == '__main__':
     writer = Writer(a.out, mimi, per_shard=100)                  # small files: a stopped Colab loses little
     if a.after: items = untried(items, a.after); print(f'{len(items)} sentences not tried in {a.after}')
     with tempfile.TemporaryDirectory() as tmp:
-        refs = references(clips, voice, tmp)
-        teacher = VoxCPM2(a.lora) if a.teacher == 'voxcpm2' else XTTS()
+        refs = natural_references(a.me, clips, tmp) if a.refs == 'natural' else references(clips, voice, tmp)
+        teacher = VoxCPM2(a.lora, cfg=a.cfg, style=a.style) if a.teacher == 'voxcpm2' else XTTS()
         distill(items, teacher, refs, voice, Whisper(a.whisper), writer, a.max_cer, speed=a.speed)
