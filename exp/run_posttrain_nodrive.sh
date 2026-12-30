@@ -23,7 +23,7 @@ PY
 SYNC=$$; [ "$HF_WRITE" = 1 ] && { ( while sleep 600; do sync_up >/dev/null 2>&1; done ) & SYNC=$!; }
 arm=shipped
 [ -f $E/pairs_${arm}_done ] || { python -u exp/make_pairs.py --ckpt $V3 --texts exp/data/posttrain_texts.jsonl \
-    --out $E/pairs_$arm.npy --n_text 1200 --takes 8 --batch 48 2>&1 | grep --line-buffered -E '0/|done|Error|Traceback' && touch $E/pairs_${arm}_done; }
+    --out $E/pairs_$arm.npy --n_text ${NTEXT:-480} --takes 6 --batch 48 --whisper large-v3-turbo 2>&1 | grep --line-buffered -E '0/|done|Error|Traceback' && touch $E/pairs_${arm}_done; }
 [ -f $E/pairs_${arm}_done ] || { echo "no pairs, stopping"; [ "$HF_WRITE" = 1 ] && kill $SYNC; exit 1; }
 [ -f $E/dpo_$arm/dpo_${arm}_hist.json ] || python -u exp/dpo.py --ckpt $V3 --pairs $E/pairs_$arm.npy --out $E/dpo_$arm --name dpo_$arm \
     --steps 150 --batch 8 --beta 0.05 --lr 3e-6 --save 25,50,75,100,150 2>&1 | grep --line-buffered -E 'step [0-9]*0 |pairs|Error|Traceback'
