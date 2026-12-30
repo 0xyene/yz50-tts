@@ -71,6 +71,10 @@ def main():
     mimi = MimiModel.from_pretrained('kyutai/mimi').to(dev).eval()
     asr = WhisperModel(a.whisper, device=dev, compute_type='float16' if dev == 'cuda' else 'int8')
     out, log, t0 = [], [], time.time()
+    if os.path.exists(a.out) and os.path.exists(a.out.replace('.npy', '') + '.json'):     # resume after a disconnect
+        out = [(d['text'], d['chosen'], d['rejected']) for d in np.load(a.out, allow_pickle=True)]
+        log = json.load(open(a.out.replace('.npy', '') + '.json')); done = {d['text'] for d in log}
+        texts = [t for t in texts if t not in done]; print('resuming with', len(out), 'pairs,', len(texts), 'sentences left', flush=True)
     gen = torch.Generator(device=dev).manual_seed(0)
     for s in range(0, len(texts), max(1, a.batch // a.takes)):
         chunk = texts[s:s + max(1, a.batch // a.takes)]
