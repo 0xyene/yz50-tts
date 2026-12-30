@@ -5,13 +5,14 @@
 #   the Colab Secrets token is read-only). Without it the results stay on the runtime: show them with exp/show_eval.py.
 #   A rerun first pulls what is already on HF, so steps that finished are skipped.
 set -o pipefail
-R=oxyene/yz50-tts; E=/content/posttrain; mkdir -p $E
+R=oxyene/yz50-tts; E=${E:-/content/posttrain}; mkdir -p $E
 cd /content/repo && git pull -q < /dev/null; git log --oneline -1
 pip -q install faster-whisper jiwer librosa nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*" 2>&1 | tail -1
-V3=$(python -c "from huggingface_hub import hf_hub_download as h; print(h('$R','tts_v3_voice_distill_step00900_a0.6_cfg1.5.pt'))")
+SHIP=$(python -c "from huggingface_hub import hf_hub_download as h; print(h('$R','tts_v3_voice_distill_step00900_a0.6_cfg1.5.pt'))")
+V3=${V3:-$SHIP}   # the model to post-train (default: shipped v3); SHIP is always scored for comparison
 python - <<PY
 from huggingface_hub import snapshot_download
-try: snapshot_download('$R', allow_patterns='posttrain/*', local_dir='/content')
+try: snapshot_download('$R', allow_patterns='posttrain/*', local_dir='/content') if '$E' == '/content/posttrain' else None
 except Exception as e: print('nothing on HF yet', e)
 PY
 sync_up() { python - <<PY
@@ -27,6 +28,6 @@ arm=shipped
 [ -f $E/pairs_${arm}_done ] || { echo "no pairs, stopping"; [ "$HF_WRITE" = 1 ] && kill $SYNC; exit 1; }
 [ -f $E/dpo_$arm/dpo_${arm}_hist.json ] || python -u exp/dpo.py --ckpt $V3 --pairs $E/pairs_$arm.npy --out $E/dpo_$arm --name dpo_$arm \
     --steps 150 --batch 8 --beta 0.05 --lr 3e-6 --save 25,50,75,100,150 2>&1 | grep --line-buffered -E 'step [0-9]*0 |pairs|Error|Traceback'
-python -u exp/eval_nat.py --ckpts $V3 $E/dpo_$arm/*.pt --out $E/eval --n_sent 150 2>&1 | grep --line-buffered -E 'WER|Error|Traceback'
+python -u exp/eval_nat.py --ckpts $(echo $SHIP $V3 | tr ' ' '\n' | sort -u) $E/dpo_$arm/*.pt --out $E/eval --n_sent 150 2>&1 | grep --line-buffered -E 'WER|Error|Traceback'
 [ "$HF_WRITE" = 1 ] && { kill $SYNC; sync_up; }
 echo ALL DONE
