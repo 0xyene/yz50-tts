@@ -1040,6 +1040,11 @@ def iter_alania_captions(
             k.replace('alania_captions:', 'yodas3:', 1) if k.startswith('alania_captions:') else k
             for k in (done_keys or ())
         )
+        bw_by_seg = (
+            dict(zip(sel['segment_id'].astype(str), sel['bandwidth_hz'].astype(float)))
+            if 'segment_id' in sel.columns and 'bandwidth_hz' in sel.columns
+            else {}
+        )
         folder = yodas3_cache_dir or os.path.join('/tmp', 'yodas3_index_cache')
         yielded = 0
         for key, seg, text, tag, extra in y3.pairs(sel, folder, done=y3_done):
@@ -1048,6 +1053,7 @@ def iter_alania_captions(
             utt_id = key.split(':', 1)[1] if ':' in key else key
             meta = dict(extra or {})
             meta.setdefault('environment', 'wild')
+            meta.setdefault('bw_hz', bw_by_seg.get(utt_id, max(float(min_bw_hz), 15000.0)))
             yield RawClip(
                 key=f'alania_captions:{utt_id}',
                 audio=np.asarray(seg, dtype=np.float32),
@@ -1508,7 +1514,7 @@ def preprocess_clip(
 
     # Measure native bandwidth before downsampling (e.g. 48 kHz studio/YODAS)
     native_bw_hz = estimate_bandwidth_hz(trimmed_native, native_sr)
-    meta_bw = clip.meta.get('bandwidth') or clip.meta.get('bw_hz')
+    meta_bw = clip.meta.get('bandwidth') or clip.meta.get('bw_hz') or clip.meta.get('bandwidth_hz')
     eff_bw_hz = float(meta_bw) if meta_bw is not None else native_bw_hz
 
     wav = resample_audio(trimmed_native, native_sr, cfg.target_sr)
@@ -1524,7 +1530,8 @@ def preprocess_clip(
     if clip.kind == 'real' and acoustics['snr_db'] < cfg.min_snr_db:
         return None, ('low_snr', {'snr_db': acoustics['snr_db']})
 
-    if cfg.min_bw_hz > 0.0 and eff_bw_hz < cfg.min_bw_hz:
+    bw_floor = cfg.min_bw_hz if meta_bw is not None else min(cfg.min_bw_hz, 0.85 * (native_sr / 2.0))
+    if bw_floor > 0.0 and eff_bw_hz < bw_floor:
         return None, ('low_bandwidth', {'bw_hz': eff_bw_hz})
 
     # 7. Run TTS-contamination detector if required or supplied for real speech
