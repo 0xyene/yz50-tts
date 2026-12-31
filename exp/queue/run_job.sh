@@ -22,11 +22,13 @@ else
 fi
 if [ $FRESH = 1 ]; then
   # 2: inputs per job (built on the Mac), and the newest earlier results
+  [ -f "$HOME/.cache/huggingface/token" ] && up "$HOME/.cache/huggingface/token" /content/in/hf_token
   case $JOB in
     pretrain) tar -cf "$Q/yodas3.tar" -C "$Q/yodas3/out" real_yodas3
               up "$HOME/yz50-tts-runs/alania.tar" /content/in/alania.tar; up "$HOME/yz50-tts-runs/nat/big.pt" /content/in/big.pt
               up "$Q/yodas3.tar" /content/in/yodas3.tar ;;
     voice)    up "$Q/pretrain/out/big_nat/big_nat.pt" /content/in/pre.pt; up "$Q/voice.tar" /content/in/voice.tar ;;
+    v4_voice) up "$HOME/yz50-tts-runs/me_raw.tar" /content/in/me_raw.tar ;;
   esac
   prev=$(ls -t "$L/out.tar" "$L/out_small.tar" 2>/dev/null | head -1)
   [ -n "$prev" ] && { log "resuming from $(basename $prev)"; up "$prev" /content/in/out.tar; }
