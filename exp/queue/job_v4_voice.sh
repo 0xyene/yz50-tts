@@ -19,6 +19,13 @@ run ${HOURS:-5} bash -c '
   VOX_DIR=$(python -c "from huggingface_hub import snapshot_download; print(snapshot_download(\"openbmb/VoxCPM2\"))")
   echo "VoxCPM2 path: $VOX_DIR"
   python -u -m pipeline.distill_v2 --me "$ME_DIR" --out "$O/alperen_lora" --out_sr 48000 --prep_lora "$VOX_DIR"
+  # Keep exact effective batch size (16) while cutting peak VRAM in half on 16GB T4 GPUs
+  VRAM_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | tr -d " ")
+  if [ "${VRAM_MB:-0}" -lt 20000 ]; then
+    sed -i "s/^batch_size: 2/batch_size: 1/; s/^grad_accum_steps: 8/grad_accum_steps: 16/; s/^max_batch_tokens: 8192/max_batch_tokens: 4096/" "$O/alperen_lora/lora.yaml"
+    echo "[T4 16GB] tuned lora.yaml -> batch_size=1, grad_accum_steps=16, max_batch_tokens=4096"
+  fi
+  export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   if [ ! -d "$O/alperen_lora/ckpt/latest" ] && [ -z "$(ls -A $O/alperen_lora/ckpt 2>/dev/null)" ]; then
     [ -d /content/VoxCPM ] || git clone -q --depth 1 https://github.com/OpenBMB/VoxCPM.git /content/VoxCPM
     (cd /content/VoxCPM && python scripts/train_voxcpm_finetune.py --config_path "$O/alperen_lora/lora.yaml")
