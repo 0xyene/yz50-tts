@@ -336,14 +336,18 @@ class Clips:
     real_paths: shards of real speech. They get their own real_train_ids / real_val_ids, and train_ids / val_ids are the
     same as without them."""
 
-    def __init__(self, paths, val_mod=100, max_val=300, real_paths=()):
+    def __init__(self, paths, val_mod=100, max_val=300, real_paths=(), separate_real_speakers=False):
         n_main = len(paths)
         paths = list(paths) + list(real_paths)
         lens, texts, spk = [], [], []
         feat_dim, feat_dtype = None, None
-        for p in paths:
+        for idx_p, p in enumerate(paths):
             with np.load(p) as d:
-                lens.append(d['lens']); spk.append(d['speaker'])
+                lens.append(d['lens'])
+                s = np.array(d['speaker'], dtype=np.int64, copy=True)
+                if separate_real_speakers and idx_p >= n_main:
+                    s = np.where(s == lab.MALE, 2, np.where(s == lab.FEMALE, 7, s))
+                spk.append(s)
                 to = np.concatenate([[0], np.cumsum(d['text_lens'])])
                 t = d['text']
                 texts += [t[to[i]:to[i + 1]] for i in range(len(d['text_lens']))]
@@ -704,7 +708,7 @@ def train(a, log):
     paths = pre_paths + (build_cache(sources, cache, kind, dev, leak, a.max_seconds, a.limit, log, a.feat) if sources else [])
     if real:
         real_paths = build_cache(real, cache, kind, dev, leak, a.max_seconds, a.limit, log, a.feat) + real_paths
-    clips = Clips(paths, real_paths=real_paths)
+    clips = Clips(paths, real_paths=real_paths, separate_real_speakers=a.separate_real_speakers)
     norm_t = (torch.zeros(1), torch.ones(1))
     stats = None
     if is_mel(kind):
@@ -918,6 +922,8 @@ def parse_args(argv=None):
     ap.add_argument('--flow_repeats', type=int, default=1, help='ar_flow: noise draws of the flow head per patch and step')
     ap.add_argument('--input_noise', type=float, default=0.0, help='ar_flow: noise on the teacher-forced Mel patches')
     ap.add_argument('--stop_pos_weight', type=float, default=None, help='ar_flow: BCE positive weight on last-patch stop head (default 10.0; try 4-5 for 12.5 Hz AudioVAE2 patch=2)')
+    ap.add_argument('--separate_real_speakers', action='store_true',
+                    help='remap real_paths speakers MALE(4)->2, FEMALE(5)->7 so multi-speaker real data does not pollute studio speaker=4/5')
     ap.add_argument('--log_every', type=int, default=100); ap.add_argument('--eval_every', type=int, default=1000)
     ap.add_argument('--save_every', type=int, default=0, help='save compact bf16 EMA milestone checkpoint to <out>/ckpts/ every N steps (0 = off)')
     ap.add_argument('--eval_wer_every', type=int, default=0, help='speak and judge pick25 every N steps (0 = off)')
