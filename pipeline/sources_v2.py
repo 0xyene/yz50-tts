@@ -1175,11 +1175,9 @@ def iter_antalia_voice(
     rows: Optional[Iterable[Dict[str, Any]]] = None,
     limit: Optional[int] = None,
 ) -> Iterator[RawClip]:
-    """Stream `cloud0day3/antalia-voice-corpus` (5h studio 48kHz natural-pause speech)."""
+    """Stream `cloud0day3/antalia-voice-corpus` (5h studio natural-pause speech)."""
     if rows is None:
-        import pyarrow.parquet as pq
-        from huggingface_hub import HfApi
-        from pipeline.scrape import hf_open
+        from huggingface_hub import HfApi, snapshot_download
 
         repo = SOURCES['antalia_voice']['repo']
         files = sorted(HfApi().list_repo_files(repo, repo_type='dataset'))
@@ -1188,22 +1186,50 @@ def iter_antalia_voice(
             if f.endswith('.parquet')
             and not re.search(r'(^|[/_-])(test|eval|validation|val|dev)([/_.-]|$)', f.lower())
         ]
-        if not shards:
-            raise RuntimeError(f'{repo}: no training parquet shards found')
+        if shards:
+            import pyarrow.parquet as pq
+            from pipeline.scrape import hf_open
 
-        def _stream() -> Iterator[Dict[str, Any]]:
-            for fn in shards:
-                with hf_open(repo, fn) as h:
-                    pf = pq.ParquetFile(h)
-                    names = pf.schema_arrow.names
-                    a_col = next((c for c in ('audio', 'wav', 'flac') if c in names), None)
-                    t_col = next((c for c in ('text_spoken', 'text', 'transcript', 'sentence') if c in names), None)
-                    if not a_col or not t_col:
-                        raise RuntimeError(f'{repo}/{fn}: missing audio/text columns in {names}')
-                    for i, b in enumerate(pf.iter_batches(64, columns=[a_col, t_col])):
-                        for j, r in enumerate(b.to_pylist()):
-                            yield {'id': f'{fn}:{i}:{j}', 'audio': r[a_col], 'text': r[t_col]}
-        rows = _stream()
+            def _stream() -> Iterator[Dict[str, Any]]:
+                for fn in shards:
+                    with hf_open(repo, fn) as h:
+                        pf = pq.ParquetFile(h)
+                        names = pf.schema_arrow.names
+                        a_col = next((c for c in ('audio', 'wav', 'flac') if c in names), None)
+                        t_col = next((c for c in ('text_spoken', 'text', 'transcript', 'sentence') if c in names), None)
+                        if not a_col or not t_col:
+                            raise RuntimeError(f'{repo}/{fn}: missing audio/text columns in {names}')
+                        for i, b in enumerate(pf.iter_batches(64, columns=[a_col, t_col])):
+                            for j, r in enumerate(b.to_pylist()):
+                                yield {'id': f'{fn}:{i}:{j}', 'audio': r[a_col], 'text': r[t_col]}
+            rows = _stream()
+        elif 'metadata.jsonl' in files:
+            def _stream_wavs() -> Iterator[Dict[str, Any]]:
+                root = snapshot_download(repo, repo_type='dataset')
+                meta_path = os.path.join(root, 'metadata.jsonl')
+                with open(meta_path, 'r', encoding='utf-8') as f:
+                    for idx, line in enumerate(f):
+                        if not line.strip():
+                            continue
+                        r = json.loads(line)
+                        if r.get('audio_qa_status') and r.get('audio_qa_status') != 'passed':
+                            continue
+                        fn = r.get('file_name') or r.get('audio')
+                        if not fn:
+                            continue
+                        wav_path = os.path.join(root, fn)
+                        if not os.path.exists(wav_path):
+                            continue
+                        yield {
+                            'id': str(r.get('clip_id') or idx),
+                            'audio': {'path': wav_path, 'sampling_rate': int(r.get('sample_rate_hz') or 24000)},
+                            'text': r.get('normalized_transcript') or r.get('transcript') or r.get('text') or '',
+                            'category': r.get('campaign_category'),
+                            'snr': r.get('estimated_snr_db'),
+                        }
+            rows = _stream_wavs()
+        else:
+            raise RuntimeError(f'{repo}: unsupported layout (no parquet or metadata.jsonl), files={files[:10]}')
 
     yielded = 0
     for idx, row in enumerate(rows):
@@ -1212,7 +1238,7 @@ def iter_antalia_voice(
         text = str(row.get('text_spoken') or row.get('text') or row.get('transcript') or '').strip()
         if not text or row.get('audio') is None:
             continue
-        audio, sr = _extract_audio_field(row['audio'], 48000)
+        audio, sr = _extract_audio_field(row['audio'], 24000)
         uid = str(row.get('id') or idx)
         yield RawClip(
             key=f'antalia_voice:{uid}',
@@ -1235,8 +1261,17 @@ def iter_emotional_tr(
 ) -> Iterator[RawClip]:
     """Stream `atasoglu/turkish-emotional-speech-100h` (Apache-2.0, 48kHz, 8 emotions + 4 styles)."""
     if rows is None:
-        from datasets import load_dataset
-        rows = load_dataset(SOURCES['emotional_tr']['repo'], split=split, streaming=True)
+        import pyarrow.parquet as pq
+        from pipeline.scrape import hf_files
+
+        def _stream() -> Iterator[Dict[str, Any]]:
+            for fname, path in hf_files(SOURCES['emotional_tr']['repo'], 'data/*.parquet'):
+                pf = pq.ParquetFile(path)
+                for j, b in enumerate(pf.iter_batches(64)):
+                    for k, r in enumerate(b.to_pylist()):
+                        r.setdefault('id', f'{os.path.basename(fname)}:{j}:{k}')
+                        yield r
+        rows = _stream()
     yielded = 0
     for idx, row in enumerate(rows):
         if limit is not None and yielded >= limit:
@@ -1358,8 +1393,17 @@ def iter_omnivoice_tr(
 ) -> Iterator[RawClip]:
     """Stream `SynDataLab-EN/omnivoice-tr` (~61h CC-BY-4.0 conversational w/ hesitations & sighs)."""
     if rows is None:
-        from datasets import load_dataset
-        rows = load_dataset(SOURCES['omnivoice_tr']['repo'], split=split, streaming=True)
+        import pyarrow.parquet as pq
+        from pipeline.scrape import hf_files
+
+        def _stream() -> Iterator[Dict[str, Any]]:
+            for fname, path in hf_files(SOURCES['omnivoice_tr']['repo'], 'data/*.parquet'):
+                pf = pq.ParquetFile(path)
+                for j, b in enumerate(pf.iter_batches(64)):
+                    for k, r in enumerate(b.to_pylist()):
+                        r.setdefault('id', f'{os.path.basename(fname)}:{j}:{k}')
+                        yield r
+        rows = _stream()
     yielded = 0
     for idx, row in enumerate(rows):
         if limit is not None and yielded >= limit:

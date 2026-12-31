@@ -4,12 +4,15 @@
 #   /content/out_small.tar  everything but *.pt, refreshed every 10 min, so a lost VM loses at most 10 min of small files
 set -o pipefail
 O=/content/out; mkdir -p $O /content/in
-if [ -f /content/in/hf_token ]; then
-  mkdir -p /root/.cache/huggingface
-  cp /content/in/hf_token /root/.cache/huggingface/token
-  chmod 600 /root/.cache/huggingface/token
-  export HF_TOKEN="$(cat /content/in/hf_token | tr -d '\r\n')"
-fi
+for tokf in /content/hf_token /content/in/hf_token; do
+  if [ -f "$tokf" ]; then
+    mkdir -p /root/.cache/huggingface
+    cp "$tokf" /root/.cache/huggingface/token
+    chmod 600 /root/.cache/huggingface/token
+    export HF_TOKEN="$(cat "$tokf" | tr -d '\r\n')"
+    break
+  fi
+done
 [ -f /content/in/out.tar ] && tar -xf /content/in/out.tar -C /content && echo "resumed from earlier results: $(du -sh $O | cut -f1)"
 echo running > /content/STATUS
 ( while sleep 600; do tar --exclude='*.pt' -cf /content/out_small.tar.tmp -C /content out 2>/dev/null && mv /content/out_small.tar.tmp /content/out_small.tar; done ) &
