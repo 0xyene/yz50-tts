@@ -536,20 +536,24 @@ class TTSContaminationDetector:
 
         # Official `cloud0day3/tts-contamination-detector` ships `detector.py` + `model.safetensors`
         # (frozen HuBERT-Large + linear head, no HuggingFace `preprocessor_config.json`).
+        det_path = None
         try:
-            import importlib.util
             from huggingface_hub import hf_hub_download
-
             det_path = hf_hub_download(self.model_id, 'detector.py', repo_type='model')
+        except Exception:
+            det_path = None
+        if det_path is not None:
+            import importlib.util
+            import sys as _sys
+
             spec = importlib.util.spec_from_file_location('_spero_tts_detector', det_path)
             if spec is not None and spec.loader is not None:
                 mod = importlib.util.module_from_spec(spec)
+                _sys.modules[spec.name] = mod
                 spec.loader.exec_module(mod)
                 if hasattr(mod, 'TTSDetector'):
                     self._spero_det = mod.TTSDetector.from_pretrained(self.model_id, device=dev)
                     return
-        except Exception:
-            pass
 
         from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
 
