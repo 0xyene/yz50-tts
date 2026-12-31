@@ -22,7 +22,8 @@ else
 fi
 if [ $FRESH = 1 ]; then
   # 2: inputs per job (built on the Mac), and the newest earlier results
-  [ -f "$HOME/.cache/huggingface/token" ] && up "$HOME/.cache/huggingface/token" /content/in/hf_token
+  printf '!mkdir -p /content/in\n' | $C exec -s $S --timeout 60 </dev/null >/dev/null 2>&1 || true
+  [ -f "$HOME/.cache/huggingface/token" ] && "$H/exp/colab_put.sh" $S "$HOME/.cache/huggingface/token" /content/in/hf_token 2>&1 | tail -1 | tee -a "$L/driver.log" || true
   case $JOB in
     pretrain) tar -cf "$Q/yodas3.tar" -C "$Q/yodas3/out" real_yodas3
               up "$HOME/yz50-tts-runs/alania.tar" /content/in/alania.tar; up "$HOME/yz50-tts-runs/nat/big.pt" /content/in/big.pt
