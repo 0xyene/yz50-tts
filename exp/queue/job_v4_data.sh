@@ -3,7 +3,7 @@
 # Uses shipped pipeline/data/yodas3_tr_index.json.gz HTTP byte-range seeker for YODAS3.1 (zero 478 GB download).
 # Est. L4 time: ~2-3 h (~5.5-8 units). Output size: ~1.8 GB float16 AudioVAE2 latents in $O/cache_v4_audiovae2.
 source /content/repo/exp/queue/common.sh
-pip -q install soundfile pandas pyarrow datasets huggingface_hub transformers 2>&1 | tail -1
+pip -q install soundfile pandas pyarrow datasets huggingface_hub transformers safetensors 2>&1 | tail -1
 CACHE="$O/cache_v4_audiovae2"
 LEAK="$O/cache_leak_eval"
 mkdir -p "$CACHE" "$LEAK"

@@ -523,16 +523,36 @@ class TTSContaminationDetector:
         self._scorer = scorer
         self._fe = None
         self._model = None
+        self._spero_det = None
         self._tts_label_idx: int = 1
 
     def _ensure_loaded(self) -> None:
-        if self._scorer is not None or self._model is not None:
+        if self._scorer is not None or self._model is not None or self._spero_det is not None:
             return
         import torch
-        from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
 
         dev = self.device or ('cuda' if torch.cuda.is_available() else 'cpu')
         self.device = dev
+
+        # Official `cloud0day3/tts-contamination-detector` ships `detector.py` + `model.safetensors`
+        # (frozen HuBERT-Large + linear head, no HuggingFace `preprocessor_config.json`).
+        try:
+            import importlib.util
+            from huggingface_hub import hf_hub_download
+
+            det_path = hf_hub_download(self.model_id, 'detector.py', repo_type='model')
+            spec = importlib.util.spec_from_file_location('_spero_tts_detector', det_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, 'TTSDetector'):
+                    self._spero_det = mod.TTSDetector.from_pretrained(self.model_id, device=dev)
+                    return
+        except Exception:
+            pass
+
+        from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
+
         self._fe = AutoFeatureExtractor.from_pretrained(self.model_id)
         self._model = AutoModelForAudioClassification.from_pretrained(self.model_id).to(dev).eval()
 
@@ -552,6 +572,14 @@ class TTSContaminationDetector:
             return float(np.clip(self._scorer(x, sr), 0.0, 1.0))
 
         self._ensure_loaded()
+        if self._spero_det is not None:
+            logits = self._spero_det.score_audio([(x, int(sr))])
+            val = float(logits[0])
+            if not math.isfinite(val):
+                return 0.0
+            prob = float(self._spero_det.probability(logits)[0])
+            return float(np.clip(prob, 0.0, 1.0))
+
         import torch
         x16 = resample_audio(x, sr, 16000)
         inputs = self._fe(x16, sampling_rate=16000, return_tensors='pt')
@@ -2034,7 +2062,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
 
     if a.source == 'alania_captions':
-        stream = iter_alania_captions(min_bw_hz=min_bw, yodas3_cache_dir=a.cache_dir, done_keys=builder.done)
+        stream = iter_alania_captions(min_bw_hz=min_bw, yodas3_cache_dir='/tmp/yodas3_captions_cache', done_keys=builder.done)
     elif a.source == 'freya_yodas':
         stream = iter_freya_yodas()
     elif a.source == 'antalia_voice':
