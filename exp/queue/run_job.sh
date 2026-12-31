@@ -29,7 +29,8 @@ if [ $FRESH = 1 ]; then
               up "$HOME/yz50-tts-runs/alania.tar" /content/in/alania.tar; up "$HOME/yz50-tts-runs/nat/big.pt" /content/in/big.pt
               up "$Q/yodas3.tar" /content/in/yodas3.tar ;;
     voice)    up "$Q/pretrain/out/big_nat/big_nat.pt" /content/in/pre.pt; up "$Q/voice.tar" /content/in/voice.tar ;;
-    v4_voice) up "$HOME/yz50-tts-runs/me_raw.tar" /content/me_raw.tar ;;
+    v4_voice)      up "$HOME/yz50-tts-runs/me_raw.tar" /content/me_raw.tar ;;
+    v4_stage1_fix) up "$HOME/yz50-tts-runs/v4_data_121h.tar" /content/v4_data_121h.tar ;;
   esac
   prev=$(ls -t "$L/out.tar" "$L/out_small.tar" 2>/dev/null | head -1)
   [ -n "$prev" ] && { log "resuming from $(basename $prev)"; up "$prev" /content/in_out.tar; }

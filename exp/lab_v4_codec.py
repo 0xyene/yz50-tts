@@ -686,18 +686,22 @@ def train(a, log):
     if a.me_raw and timbre_ref is None:
         raise SystemExit(f'--me_raw {a.me_raw}: no .wav files')
 
-    sources = []
+    sources, pre_paths = [], []
+    if a.shard_dir:
+        pre_paths = sorted(glob.glob(os.path.join(a.shard_dir, '*.npz')))
+        if not pre_paths:
+            raise SystemExit(f'--shard_dir {a.shard_dir}: no .npz shards found')
     if a.alania:
         sources.append((f'alania{a.alania[0]}-{a.alania[1]}', iter_alania(a.alania[0], a.alania[1], f'{a.cache}/tmp')))
     if a.wavdir:
         sources.append((f'wavdir_{os.path.basename(os.path.normpath(a.wavdir))}', iter_wavdir(a.wavdir, a.speaker)))
     if a.manifest:
         sources.append((f'manifest_{os.path.splitext(os.path.basename(a.manifest))[0]}', iter_manifest(a.manifest, a.speaker)))
-    assert sources, 'give at least one of --alania / --wavdir / --manifest'
+    assert sources or pre_paths, 'give at least one of --alania / --wavdir / --manifest / --shard_dir'
     real, real_paths = real_sources(a, log)
     cache = os.path.join(a.cache, feat_kind + (f'_limit{a.limit}' if a.limit else ''))
     leak = leak_checker(not a.no_leak_check)
-    paths = build_cache(sources, cache, kind, dev, leak, a.max_seconds, a.limit, log, a.feat)
+    paths = pre_paths + (build_cache(sources, cache, kind, dev, leak, a.max_seconds, a.limit, log, a.feat) if sources else [])
     if real:
         real_paths = build_cache(real, cache, kind, dev, leak, a.max_seconds, a.limit, log, a.feat) + real_paths
     clips = Clips(paths, real_paths=real_paths)
@@ -881,6 +885,7 @@ def parse_args(argv=None):
     ap.add_argument('--preset', default='small', choices=['tiny', 'small', 'large'])
     ap.add_argument('--run', help='run name (default <model>_<preset>)')
     ap.add_argument('--alania', type=int, nargs=2, metavar=('FIRST', 'END'))
+    ap.add_argument('--shard_dir', help='pre-encoded feature shards (*.npz) for main training source (skips download/encode)')
     ap.add_argument('--wavdir'); ap.add_argument('--manifest')
     ap.add_argument('--issai', type=float, default=0.0, metavar='HOURS', help='real speech: this many clean hours of the ISSAI corpus')
     ap.add_argument('--issai_dir', help='real speech filtered earlier: wavs + metadata.jsonl, or feature shards')
@@ -964,7 +969,7 @@ def parse_args(argv=None):
     if a.temp is None:
         a.temp = default_temp(a.model)
     a.out = a.out or default_out()
-    for k in ('wavdir', 'issai_dir', 'extra_wavdir', 'me_raw'):
+    for k in ('wavdir', 'issai_dir', 'extra_wavdir', 'me_raw', 'shard_dir'):
         if getattr(a, k):
             setattr(a, k, os.path.expanduser(getattr(a, k)))
     return a
