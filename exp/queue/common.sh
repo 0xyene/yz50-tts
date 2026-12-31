@@ -13,7 +13,9 @@ for tokf in /content/hf_token /content/in/hf_token; do
     break
   fi
 done
-[ -f /content/in/out.tar ] && tar -xf /content/in/out.tar -C /content && echo "resumed from earlier results: $(du -sh $O | cut -f1)"
+for prevtar in /content/in_out.tar /content/in/out.tar; do
+  [ -f "$prevtar" ] && tar -xf "$prevtar" -C /content && echo "resumed from earlier results: $(du -sh $O | cut -f1)" && break
+done
 echo running > /content/STATUS
 ( while sleep 600; do tar --exclude='*.pt' -cf /content/out_small.tar.tmp -C /content out 2>/dev/null && mv /content/out_small.tar.tmp /content/out_small.tar; done ) &
 SMALL=$!

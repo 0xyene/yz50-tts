@@ -29,10 +29,10 @@ if [ $FRESH = 1 ]; then
               up "$HOME/yz50-tts-runs/alania.tar" /content/in/alania.tar; up "$HOME/yz50-tts-runs/nat/big.pt" /content/in/big.pt
               up "$Q/yodas3.tar" /content/in/yodas3.tar ;;
     voice)    up "$Q/pretrain/out/big_nat/big_nat.pt" /content/in/pre.pt; up "$Q/voice.tar" /content/in/voice.tar ;;
-    v4_voice) up "$HOME/yz50-tts-runs/me_raw.tar" /content/in/me_raw.tar ;;
+    v4_voice) up "$HOME/yz50-tts-runs/me_raw.tar" /content/me_raw.tar ;;
   esac
   prev=$(ls -t "$L/out.tar" "$L/out_small.tar" 2>/dev/null | head -1)
-  [ -n "$prev" ] && { log "resuming from $(basename $prev)"; up "$prev" /content/in/out.tar; }
+  [ -n "$prev" ] && { log "resuming from $(basename $prev)"; up "$prev" /content/in_out.tar; }
   # 3
   printf '%s\n' '%%bash' "cd /content && rm -rf repo && git clone -q -b v2 https://github.com/0xyene/yz50-tts repo && HOURS=$HOURS bash repo/exp/queue/job_$JOB.sh > /content/job.log 2>&1" \
     | nohup $C exec -s $S --timeout 0 > "$L/exec.out" 2>&1 &

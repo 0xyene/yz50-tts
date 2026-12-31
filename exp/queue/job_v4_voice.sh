@@ -6,7 +6,8 @@
 source /content/repo/exp/queue/common.sh
 pip -q install voxcpm soundfile pandas pyarrow datasets huggingface_hub transformers torchaudio 2>&1 | tail -1
 mkdir -p /content/me_data "$O/alperen_lora" "$O/me_distill_v2" "$O/me_short_mms"
-tar -xf /content/in/me_raw.tar -C /content/me_data
+ME_TAR=/content/me_raw.tar; [ -f "$ME_TAR" ] || ME_TAR=/content/in/me_raw.tar
+tar -xf "$ME_TAR" -C /content/me_data
 ME_DIR="/content/me_data/me_raw"
 [ -d "$ME_DIR" ] || ME_DIR="/content/me_data"
 
