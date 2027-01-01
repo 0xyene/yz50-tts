@@ -114,21 +114,25 @@ def config_from_dict(d):
 
 
 def get_config(kind, preset='small', **overrides):
-    """Named presets. Param counts (see tests): small ~35-45M, large ~250-300M."""
-    t_small, t_large = TextEncoderConfig(256, 4, 4), TextEncoderConfig(512, 6, 8)
+    """Named presets. Param counts (see tests): small ~35-45M, medium ~130-150M, large ~250-300M."""
+    t_small, t_med, t_large = TextEncoderConfig(256, 4, 4), TextEncoderConfig(384, 6, 6), TextEncoderConfig(512, 6, 8)
     t_tiny = TextEncoderConfig(64, 1, 2)
     table = {   # exact counts in the comments (tests/test_v4_models.py checks the ranges)
-        # 39.1M / 280.1M: backbone 6 x 512 + flow head 4 x 384 | backbone 12 x 1024 + head 6 x 768
+        # 39.1M / 131.8M / 280.1M: backbone 6x512+head 4x384 | 10x768+6x512 | 12x1024+6x768
         ('ar_flow', 'small'): dict(text=t_small, dim=512, n_layers=6, n_heads=8, head_dim=384, head_layers=4, head_heads=6),
+        ('ar_flow', 'medium'): dict(text=t_med, dim=768, n_layers=10, n_heads=12, head_dim=512, head_layers=6, head_heads=8),
         ('ar_flow', 'large'): dict(text=t_large, dim=1024, n_layers=12, n_heads=16, head_dim=768, head_layers=6, head_heads=12),
-        # 38.4M / 292.9M: DiT 6 x 512 | 12 x 1024
+        # 38.4M / 138M / 292.9M: DiT 6x512 | 10x768 | 12x1024
         ('mmdit_flow', 'small'): dict(text=t_small, dim=512, n_layers=6, n_heads=8),
+        ('mmdit_flow', 'medium'): dict(text=t_med, dim=768, n_layers=10, n_heads=12),
         ('mmdit_flow', 'large'): dict(text=t_large, dim=1024, n_layers=12, n_heads=16),
-        # 38.5M / 293.5M: the same DiT, its input layer wider by the text dim
+        # 38.5M / 138M / 293.5M: the same DiT, its input layer wider by the text dim
         ('f5_flow', 'small'): dict(text=t_small, dim=512, n_layers=6, n_heads=8),
+        ('f5_flow', 'medium'): dict(text=t_med, dim=768, n_layers=10, n_heads=12),
         ('f5_flow', 'large'): dict(text=t_large, dim=1024, n_layers=12, n_heads=16),
-        # 43.8M / 292.2M: 16 codebook embeddings + 16 heads are ~25M / ~50M of these
+        # 43.8M / 135M / 292.2M
         ('dual_ar_mimi16', 'small'): dict(text=t_small, dim=384, n_layers=6, n_heads=6, head_dim=192, head_layers=3, head_heads=3),
+        ('dual_ar_mimi16', 'medium'): dict(text=t_med, dim=768, n_layers=8, n_heads=12, head_dim=384, head_layers=4, head_heads=6),
         ('dual_ar_mimi16', 'large'): dict(text=t_large, dim=1024, n_layers=12, n_heads=16, head_dim=512, head_layers=4, head_heads=8),
     }
     if overrides.get('feat', 'mel') != 'mel':                                # another feature space brings its own shape

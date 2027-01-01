@@ -1181,10 +1181,19 @@ def iter_freya_yodas(
     split: str = 'train',
     limit: Optional[int] = None,
 ) -> Iterator[RawClip]:
-    """Stream `freyavoice/yz50-yodas-tr-1000h` (1,000h real YODAS-TR)."""
+    """Stream `freyavoice/yz50-yodas-tr-1000h` (497h Freya re-transcribed YODAS-TR via pyarrow)."""
     if rows is None:
-        from datasets import load_dataset
-        rows = load_dataset(SOURCES['freya_yodas']['repo'], split=split, streaming=True)
+        import pyarrow.parquet as pq
+        from pipeline.scrape import hf_files
+
+        def _stream() -> Iterator[Dict[str, Any]]:
+            for fname, path in hf_files(SOURCES['freya_yodas']['repo'], 'data/labeled/train-*.parquet'):
+                pf = pq.ParquetFile(path)
+                for j, b in enumerate(pf.iter_batches(64)):
+                    for k, r in enumerate(b.to_pylist()):
+                        r.setdefault('id', f'{os.path.basename(fname)}:{j}:{k}')
+                        yield r
+        rows = _stream()
     yielded = 0
     for idx, row in enumerate(rows):
         if limit is not None and yielded >= limit:
@@ -1346,10 +1355,19 @@ def iter_tsc_clean(
     split: str = 'train',
     limit: Optional[int] = None,
 ) -> Iterator[RawClip]:
-    """Stream `KaanAydinli/tsc-tr-filtered-94h-clean` (MIT 94h clean TSC)."""
+    """Stream `KaanAydinli/tsc-tr-filtered-94h-clean` (MIT 94h clean TSC via pyarrow)."""
     if rows is None:
-        from datasets import load_dataset
-        rows = load_dataset(SOURCES['tsc_clean']['repo'], split=split, streaming=True)
+        import pyarrow.parquet as pq
+        from pipeline.scrape import hf_files
+
+        def _stream() -> Iterator[Dict[str, Any]]:
+            for fname, path in hf_files(SOURCES['tsc_clean']['repo'], 'data/train-*.parquet'):
+                pf = pq.ParquetFile(path)
+                for j, b in enumerate(pf.iter_batches(64)):
+                    for k, r in enumerate(b.to_pylist()):
+                        r.setdefault('id', f'{os.path.basename(fname)}:{j}:{k}')
+                        yield r
+        rows = _stream()
     yielded = 0
     for idx, row in enumerate(rows):
         if limit is not None and yielded >= limit:

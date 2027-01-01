@@ -442,7 +442,7 @@ class Batches:
         return b
 
 
-def collate(clips, ids, kind, norm, dev):
+def collate_cpu(clips, ids, kind, norm, pin=False):
     B = len(ids)
     L = max(len(clips.text[i]) for i in ids)
     T = max(int(clips.lens[i]) for i in ids)
@@ -457,11 +457,26 @@ def collate(clips, ids, kind, norm, dev):
         text[b, :tlen[b]] = torch.from_numpy(clips.text[i].astype(np.int64))
         f = torch.from_numpy(clips.feature(i).astype(np.float32 if is_mel(kind) else np.int64))
         feat[b, :flen[b]] = (f - norm[0]) / norm[1] if is_mel(kind) else f
-    batch = dict(text=text.to(dev), text_mask=V.lengths_to_mask(tlen, L).to(dev),
-                 speaker=torch.from_numpy(clips.speaker[ids]).to(dev))
-    fmask = V.lengths_to_mask(flen, T).to(dev)
-    feat = feat.to(dev) * (fmask[..., None] if is_mel(kind) else fmask[..., None].long())
+    tmask = V.lengths_to_mask(tlen, L)
+    fmask = V.lengths_to_mask(flen, T)
+    spk = torch.from_numpy(clips.speaker[ids])
+    if pin:
+        text, tmask, spk, feat, fmask = (x.pin_memory() for x in (text, tmask, spk, feat, fmask))
+    return text, tmask, spk, feat, fmask
+
+
+def to_device_batch(packed, kind, dev):
+    text, tmask, spk, feat, fmask = packed
+    nb = dev == 'cuda'
+    batch = dict(text=text.to(dev, non_blocking=nb), text_mask=tmask.to(dev, non_blocking=nb),
+                 speaker=spk.to(dev, non_blocking=nb))
+    fmask = fmask.to(dev, non_blocking=nb)
+    feat = feat.to(dev, non_blocking=nb) * (fmask[..., None] if is_mel(kind) else fmask[..., None].long())
     return batch, feat, fmask
+
+
+def collate(clips, ids, kind, norm, dev):
+    return to_device_batch(collate_cpu(clips, ids, kind, norm, pin=False), kind, dev)
 
 
 def run_model(model, kind, batch, feat, fmask, generator=None):
@@ -794,17 +809,29 @@ def train(a, log):
     if a.eval_wer_every:                                        # before the first step: a missing judge must not cost GPU time
         with torch.random.fork_rng():
             synth, judge = Synth(kind, norm_t, dev, a.vocoder, a.feat, a.n_steps), Judge(dev, a.whisper, log)
+    train_model = model
+    if a.compile and bf16 and hasattr(torch, 'compile'):
+        log(f'[{run}] enabling torch.compile(dynamic=True) for training step')
+        train_model = torch.compile(model, dynamic=True)
+    from concurrent.futures import ThreadPoolExecutor
+    pin = dev == 'cuda'
+    pool = ThreadPoolExecutor(max_workers=2)
     t0, recent = time.time(), []
     model.train()
-    for step in range(start, a.steps):
+    fut = pool.submit(collate_cpu, clips, train_b.next(), kind, norm_t, pin) if start < a.steps else None
+    try:
+      for step in range(start, a.steps):
         f = wsd_factor(step, a.steps, a.warmup, a.decay_frac, a.min_lr_frac)
         for o, bl in zip(opts, base_lr):
             for g, l0 in zip(o.param_groups, bl):
                 g['lr'] = l0 * f
-        ids = train_b.next()
-        batch, feat, fmask = collate(clips, ids, kind, norm_t, dev)
+        packed = fut.result()
+        will_save = ((step + 1) % a.eval_every == 0) or (step + 1 == a.steps)
+        # Don't prefetch across a checkpoint save boundary so train_b RNG/ptr stays bit-exact on resume
+        fut = None if will_save else pool.submit(collate_cpu, clips, train_b.next(), kind, norm_t, pin)
+        batch, feat, fmask = to_device_batch(packed, kind, dev)
         with autocast():
-            out = run_model(model, kind, batch, feat, fmask)
+            out = run_model(train_model, kind, batch, feat, fmask)
         for o in opts:
             o.zero_grad(set_to_none=True)
         out['loss'].backward()
@@ -831,7 +858,7 @@ def train(a, log):
             torch.save(dict(model=snap_w, cfg=V.config_to_dict(cfg), kind=kind, preset=a.preset, mel_norm=stats,
                             step=step + 1, args=vars(a)), sp + '.part')
             os.replace(sp + '.part', sp)
-        if (step + 1) % a.eval_every == 0 or step + 1 == a.steps:
+        if will_save:
             e = evaluate()
             tr = {k: float(np.mean([r[k] for r in recent])) for k in recent[-1]}
             before = [h['val_loss'] for h in hist if 'val_loss' in h]
@@ -848,8 +875,12 @@ def train(a, log):
                 os.makedirs(f'{a.out}/wav', exist_ok=True)
                 for i, w in enumerate(wavs):
                     lab.save_wav(f'{a.out}/wav/{run}_step{step + 1:05d}_{i}.wav', w, out_sr)
+            if step + 1 < a.steps:
+                fut = pool.submit(collate_cpu, clips, train_b.next(), kind, norm_t, pin)
         elif snap:
             hist.append(dict(snap, step=step + 1, minutes=minutes0 + (time.time() - t0) / 60, audio_h=seen_s / 3600))
+    finally:
+      pool.shutdown(wait=False)
 
     with ema.applied(model):
         final = {k: v.to(torch.bfloat16) if v.is_floating_point() else v for k, v in model.state_dict().items()}
@@ -886,7 +917,8 @@ def parse_args(argv=None):
     ap.add_argument('--model', required=True, choices=list(V.MODELS))
     ap.add_argument('--feat', default='mel', choices=['mel', 'audiovae2'], help='what the flow models generate')
     ap.add_argument('--patch', type=int, default=None, help='ar_flow: frames per step (default 4 for mel, 2 for audiovae2)')
-    ap.add_argument('--preset', default='small', choices=['tiny', 'small', 'large'])
+    ap.add_argument('--preset', default='small', choices=['tiny', 'small', 'medium', 'large'])
+    ap.add_argument('--compile', action='store_true', help='torch.compile training forward/backward on Ampere+ GPUs')
     ap.add_argument('--run', help='run name (default <model>_<preset>)')
     ap.add_argument('--alania', type=int, nargs=2, metavar=('FIRST', 'END'))
     ap.add_argument('--shard_dir', help='pre-encoded feature shards (*.npz) for main training source (skips download/encode)')
