@@ -537,32 +537,8 @@ def select_best_of_k(candidates: Sequence[dict[str, Any]]) -> dict[str, Any] | N
 # ---------------------------------------------------------------- LeakCheck (Freya + Antalia-eval + me_read/val)
 def antalia_eval_sentences(local_files_only: bool = False) -> list[str]:
     """Load the 120 held-out prompts of `cloud0day3/antalia-eval`."""
-    from huggingface_hub import HfApi, hf_hub_download
-
-    repo = 'cloud0day3/antalia-eval'
-    files = sorted(HfApi().list_repo_files(repo, repo_type='dataset'))
-    texts: list[str] = []
-    for f in files:
-        fl = f.lower()
-        if fl.endswith('.jsonl') or fl.endswith('.json'):
-            p = hf_hub_download(repo, f, repo_type='dataset', local_files_only=local_files_only)
-            raw = open(p, encoding='utf-8').read()
-            rows = json.loads(raw) if raw.lstrip().startswith('[') else [json.loads(l) for l in raw.splitlines() if l.strip()]
-            for r in rows:
-                if isinstance(r, str):
-                    texts.append(r)
-                elif isinstance(r, dict):
-                    t = r.get('text') or r.get('text_spoken') or r.get('prompt') or r.get('sentence')
-                    if t:
-                        texts.append(str(t))
-        elif fl.endswith('.parquet'):
-            import pyarrow.parquet as pq
-            p = hf_hub_download(repo, f, repo_type='dataset', local_files_only=local_files_only)
-            tbl = pq.read_table(p)
-            col = next((c for c in ('text', 'text_spoken', 'prompt', 'sentence') if c in tbl.schema.names), None)
-            if col:
-                texts.extend(str(v) for v in tbl[col].to_pylist() if v)
-    return texts
+    from pipeline.sources_v2 import load_antalia_eval
+    return load_antalia_eval()
 
 
 def build_leak_check(
@@ -631,32 +607,31 @@ def _capitalize_tr(t: str) -> str:
 def alania_domain_texts(max_rows: int = 100_000) -> Iterable[dict[str, Any]]:
     """Stream Turkish prompts from `cloud0day3/alania-domain-text-tr`."""
     import pyarrow.parquet as pq
-    from huggingface_hub import HfApi, HfFileSystem
+    from huggingface_hub import HfApi, hf_hub_download
 
     repo = 'cloud0day3/alania-domain-text-tr'
     files = sorted(f for f in HfApi().list_repo_files(repo, repo_type='dataset') if f.endswith('.parquet'))
-    fs = HfFileSystem()
     seen = 0
     for f in files:
-        with fs.open(f'datasets/{repo}/{f}') as h:
-            pf = pq.ParquetFile(h)
-            cols = pf.schema_arrow.names
-            tcol = next((c for c in ('text_spoken', 'text', 'sentence', 'prompt') if c in cols), None)
-            if not tcol:
-                continue
-            idcol = next((c for c in ('id', 'uid', 'row_id') if c in cols), None)
-            catcol = next((c for c in ('domain', 'category', 'text_category', 'cat') if c in cols), None)
-            read_cols = [c for c in (idcol, tcol, catcol) if c]
-            for batch in pf.iter_batches(2048, columns=read_cols):
-                for idx, r in enumerate(batch.to_pylist()):
-                    yield dict(
-                        id=str(r[idcol]) if idcol else f'{f}:{seen + idx}',
-                        text=r[tcol],
-                        cat=r.get(catcol) if catcol else None,
-                    )
-                    seen += 1
-                    if max_rows and seen >= max_rows:
-                        return
+        local_p = hf_hub_download(repo, f, repo_type='dataset')
+        pf = pq.ParquetFile(local_p)
+        cols = pf.schema_arrow.names
+        tcol = next((c for c in ('text_spoken', 'text', 'sentence', 'prompt') if c in cols), None)
+        if not tcol:
+            continue
+        idcol = next((c for c in ('id', 'uid', 'row_id') if c in cols), None)
+        catcol = next((c for c in ('domain', 'category', 'text_category', 'cat') if c in cols), None)
+        read_cols = [c for c in (idcol, tcol, catcol) if c]
+        for batch in pf.iter_batches(2048, columns=read_cols):
+            for idx, r in enumerate(batch.to_pylist()):
+                yield dict(
+                    id=str(r[idcol]) if idcol else f'{f}:{seen + idx}',
+                    text=r[tcol],
+                    cat=r.get(catcol) if catcol else None,
+                )
+                seen += 1
+                if max_rows and seen >= max_rows:
+                    return
 
 
 def pick_conversational_prompts(
