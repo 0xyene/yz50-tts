@@ -40,8 +40,10 @@ run ${HOURS:-5} bash -c '
   fi
 
   echo "=== [2/4] Distillation v2 (Best-of-3, ö-start gate, 11-band timbre_z<=1.35, natural-pause gate, AudioVAE2 cache) ==="
+  DISTILL_N=500
+  [ "${VRAM_MB:-0}" -ge 20000 ] && DISTILL_N=1000
   python -u -m pipeline.distill_v2 --me "$ME_DIR" --out "$O/me_distill_v2" \
-    --n 1200 --k 3 --teacher voxcpm2 $LORA_FLAG --out_sr 48000 \
+    --n "$DISTILL_N" --k 3 --teacher voxcpm2 $LORA_FLAG --out_sr 48000 \
     --max_wer 0.06 --max_cer 0.03 --max_start_cer 0.15 --max_timbre_z 1.35 \
     --min_cps 14.0 --max_cps 19.8 --whisper large-v3-turbo --cache_audiovae2
 

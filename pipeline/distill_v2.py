@@ -536,9 +536,30 @@ def select_best_of_k(candidates: Sequence[dict[str, Any]]) -> dict[str, Any] | N
 
 # ---------------------------------------------------------------- LeakCheck (Freya + Antalia-eval + me_read/val)
 def antalia_eval_sentences(local_files_only: bool = False) -> list[str]:
-    """Load the 120 held-out prompts of `cloud0day3/antalia-eval`."""
-    from pipeline.sources_v2 import load_antalia_eval
-    return load_antalia_eval()
+    """Load the held-out Turkish eval prompts of `cloud0day3/antalia-eval` (skipping large Common Voice manifests)."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    repo = 'cloud0day3/antalia-eval'
+    files = sorted(HfApi().list_repo_files(repo, repo_type='dataset'))
+    texts: list[str] = []
+    for f in files:
+        fl = f.lower()
+        if 'manifests/' in fl or 'dataset_infos' in fl:
+            continue
+        if fl.endswith('.jsonl'):
+            p = hf_hub_download(repo, f, repo_type='dataset', local_files_only=local_files_only)
+            for line in open(p, encoding='utf-8'):
+                line = line.strip()
+                if not line:
+                    continue
+                r = json.loads(line)
+                if isinstance(r, str):
+                    texts.append(r)
+                elif isinstance(r, dict):
+                    t = r.get('text') or r.get('text_spoken') or r.get('prompt') or r.get('sentence')
+                    if t:
+                        texts.append(str(t))
+    return texts
 
 
 def build_leak_check(
@@ -616,10 +637,10 @@ def alania_domain_texts(max_rows: int = 100_000) -> Iterable[dict[str, Any]]:
         local_p = hf_hub_download(repo, f, repo_type='dataset')
         pf = pq.ParquetFile(local_p)
         cols = pf.schema_arrow.names
-        tcol = next((c for c in ('text_spoken', 'text', 'sentence', 'prompt') if c in cols), None)
+        tcol = next((c for c in ('text_model', 'text_raw', 'text_spoken', 'text', 'sentence', 'prompt') if c in cols), None)
         if not tcol:
             continue
-        idcol = next((c for c in ('id', 'uid', 'row_id') if c in cols), None)
+        idcol = next((c for c in ('line_id', 'id', 'uid', 'row_id') if c in cols), None)
         catcol = next((c for c in ('domain', 'category', 'text_category', 'cat') if c in cols), None)
         read_cols = [c for c in (idcol, tcol, catcol) if c]
         for batch in pf.iter_batches(2048, columns=read_cols):
@@ -1277,21 +1298,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     voice = legacy_distill.Voice(clips_24k, core.Speaker())
     utmos_fn = core.Utmos() if a.utmos else None
 
-    vae = None
-    if a.cache_audiovae2:
-        from exp.audiovae2 import AudioVAE2
-        vae = AudioVAE2.from_pretrained(core.device())
-
-    writer = DistillV2Writer(a.out, out_sr=a.out_sr, vae=vae)
+    # Keep AudioVAE2 unloaded during VoxCPM2+Whisper distillation to stay within 12.7 GB T4 host RAM;
+    # encode all kept WAVs to AudioVAE2 in a clean second pass after freeing teacher & Whisper.
+    writer = DistillV2Writer(a.out, out_sr=a.out_sr, vae=None)
     with tempfile.TemporaryDirectory() as tmp:
         refs = build_references(clips, voice, tmp)
         teacher = legacy_distill.VoxCPM2(a.lora) if a.teacher == 'voxcpm2' else legacy_distill.XTTS()
+        asr = core.Whisper(a.whisper)
         distill_v2(
             items,
             teacher,
             refs,
             timbre_ref,
-            core.Whisper(a.whisper),
+            asr,
             writer,
             voice=voice,
             utmos=utmos_fn,
@@ -1303,6 +1322,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_cps=a.min_cps,
             max_cps=a.max_cps,
         )
+        del teacher, asr, voice, utmos_fn
+        import gc, torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    if a.cache_audiovae2:
+        from exp.audiovae2 import AudioVAE2
+        import soundfile as sf
+        vae = AudioVAE2.from_pretrained(core.device())
+        vae_dir = os.path.join(a.out, 'audiovae2')
+        os.makedirs(vae_dir, exist_ok=True)
+        meta_path = os.path.join(a.out, 'metadata.jsonl')
+        rows_kept = DistillV2Writer._lines(meta_path)
+        wavs_24k, text_ids, spks = [], [], []
+        for r in rows_kept:
+            wp = os.path.join(a.out, r.get('file') or f"wav/{r['key']}.wav")
+            if not os.path.exists(wp):
+                continue
+            ids = encode_text(r['text'])
+            if not ids:
+                continue
+            y, sr = sf.read(wp, dtype='float32')
+            if y.ndim > 1:
+                y = y.mean(1)
+            wavs_24k.append(resample(y, sr, SR))
+            text_ids.append(np.array(ids, dtype=np.int16))
+            spks.append(int(r.get('speaker', ME)))
+        feats = []
+        for i in range(0, len(wavs_24k), 16):
+            feats.extend([z.cpu().numpy().astype(np.float16) for z in vae.encode_batch(wavs_24k[i:i + 16], SR)])
+        if feats:
+            out_p = os.path.join(vae_dir, 'distill_v2_0000.npz')
+            tmp_p = out_p[:-4] + '.part.npz'
+            np.savez(
+                tmp_p,
+                feat=np.concatenate(feats),
+                lens=np.array([len(f) for f in feats], dtype=np.int32),
+                text=np.concatenate(text_ids).astype(np.int16),
+                text_lens=np.array([len(t) for t in text_ids], dtype=np.int32),
+                speaker=np.array(spks, dtype=np.int8),
+            )
+            os.replace(tmp_p, out_p)
+            open(os.path.join(vae_dir, 'distill_v2.complete'), 'w').write(json.dumps(dict(clips=len(feats))))
+            print(f'[distill_v2] cached {len(feats)} AudioVAE2 clips -> {out_p}', flush=True)
     return 0
 
 

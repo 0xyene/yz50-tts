@@ -101,7 +101,8 @@ class VoxCPM2:
         import torch
         if not hasattr(torch.jit, 'script'): torch.jit.script = lambda f: f     # removed in new torch versions, voxcpm 2.0.3 still uses it
         from voxcpm import VoxCPM
-        kw = dict(optimize=device() == 'cuda')
+        can_compile = device() == 'cuda' and torch.cuda.get_device_capability()[0] >= 8
+        kw = dict(optimize=can_compile)
         if lora:
             from voxcpm.model.voxcpm2 import LoRAConfig
             kw.update(lora_weights_path=lora, lora_config=LoRAConfig(**json.load(open(f'{lora}/lora_config.json'))['lora_config']))
