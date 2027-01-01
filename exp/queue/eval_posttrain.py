@@ -13,7 +13,7 @@ for p in (ROOT, os.path.join(ROOT, 'exp')):
 
 import lab
 import timbre
-from lab_v4_codec import Judge, Synthesizer, load_run, score
+from lab_v4_codec import Judge, Synth, load_run, score
 
 DEMO_PROMPTS = [
     'Merhaba, ben Alperen. Bugün size küçük bir projeden bahsetmek istiyorum.',
@@ -22,7 +22,36 @@ DEMO_PROMPTS = [
     'Evet, tamamdır.',
     'Bir saniye bakayım, hemen dönüş yapıyorum.',
     'Ya açıkçası bunu ben de çok merak ediyorum, deneyip görelim.',
+    'Yemekten sonra bulaşıkları makineye dizme işini bugün ben hallederim.',
+    'Hoş geldin, nasılsın?',
 ]
+
+
+def _speaker_sim(wavs, sr, me_raw_dir):
+    try:
+        import glob, numpy as np, soundfile as sf
+        from pipeline import core
+        spk = core.Speaker()
+        ref_embs = []
+        for p in sorted(glob.glob(os.path.join(me_raw_dir, '*.wav')))[:40]:
+            y, rsr = sf.read(p, dtype='float32')
+            if y.ndim > 1:
+                y = y.mean(1)
+            ref_embs.append(spk.embed(core.resample(y, rsr, core.SR)))
+        if not ref_embs:
+            return float('nan')
+        centroid = np.mean(ref_embs, axis=0)
+        centroid = centroid / (np.linalg.norm(centroid) + 1e-8)
+        sims = []
+        for w in wavs:
+            if len(w) < sr // 4:
+                continue
+            e = spk.embed(core.resample(w.astype(np.float32), sr, core.SR))
+            sims.append(float(np.dot(e, centroid) / (np.linalg.norm(e) + 1e-8)))
+        return float(np.mean(sims)) if sims else float('nan')
+    except Exception as e:
+        print(f'[eval_posttrain] speaker sim skipped: {e}', flush=True)
+        return float('nan')
 
 
 def main() -> int:
@@ -46,18 +75,21 @@ def main() -> int:
             continue
         seen_paths.add(os.path.abspath(path))
         model, norm = load_run(path, a.device)
-        synth = Synthesizer(model.c.kind, norm, a.device, feat=model.c.feat, n_steps=16)
+        synth = Synth(model.c.kind, norm, a.device, feat=model.c.feat, n_steps=16)
         res = score(model, synth, judge, a.device, a.n_sent, lab.ME, 2.0, a.out, name, split='pick', timbre_ref=ref)
+        wavs = synth(model, DEMO_PROMPTS, lab.ME, cfg_scale=2.0, seed=42)
+        for i, w in enumerate(wavs):
+            lab.save_wav(os.path.join(a.out, 'wav', f'{name}_demo_{i}.wav'), w, synth.sr)
+        sim = _speaker_sim(wavs, synth.sr, a.me_raw)
+        res['voice_sim_centroid'] = sim
         summary[name] = res
         tz = res.get('timbre_z', float('nan'))
         print(
             f"[{name}] WER={res['wer']*100:.1f}% CER={res['cer']*100:.1f}% "
-            f"UTMOS={res['utmos']:.2f} pauses={res['pauses']:.2f} cps={res['cps']:.1f} timbre_z={tz:.2f}",
+            f"UTMOS={res['utmos']:.2f} pauses={res['pauses']:.2f} cps={res['cps']:.1f} "
+            f"timbre_z={tz:.2f} voice_sim={sim:.3f}",
             flush=True,
         )
-        wavs = synth(model, DEMO_PROMPTS, lab.ME, cfg_scale=2.0, seed=42)
-        for i, w in enumerate(wavs):
-            lab.save_wav(os.path.join(a.out, 'wav', f'{name}_demo_{i}.wav'), w, synth.sr)
 
     out_json = os.path.join(a.out, 'posttrain_eval.json')
     with open(out_json, 'w', encoding='utf-8') as fh:
