@@ -14,7 +14,7 @@ for p in (ROOT, os.path.join(ROOT, 'exp')):
 
 import lab
 from exp.audiovae2 import AudioVAE2
-from mel_vocoder import SR, resample
+from pipeline.core import SR, resample
 from pipeline.distill_v2 import build_leak_check, load_me_raw
 
 
