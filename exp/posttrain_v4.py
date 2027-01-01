@@ -527,7 +527,7 @@ def load_samples_from_paths(
                         continue
                     samples.append(dict(
                         text_ids=text[t_off[i]:t_off[i + 1]].copy(),
-                        feat=feat[f_off[i]:f_off[i + 1]].astype(np.float32).copy(),
+                        feat=feat[f_off[i]:f_off[i + 1]].copy(),
                         speaker=int(spks[i]),
                         dur_s=dur_s,
                     ))
@@ -615,7 +615,7 @@ def collate_samples(
 
     for b, (t_arr, f_arr) in enumerate(zip(t_list, f_list)):
         text[b, :len(t_arr)] = torch.from_numpy(t_arr)
-        ft = torch.from_numpy(f_arr)
+        ft = torch.from_numpy(f_arr).float()
         if mean_t is not None and std_t is not None:
             ft = (ft - mean_t) / std_t.clamp(min=1e-6)
         mel[b, :len(f_arr)] = ft
@@ -1369,9 +1369,20 @@ def stage2_voice_lock(
     - Guards training with `AutoAbortMonitor` (auto-stops & restores best weights on regression).
     """
     ref_model = clone_frozen_ref(model)
+    # Warm-start unseen target speaker embedding (e.g. ME=6) from MALE(4) so step 0 starts in-distribution
+    if hasattr(model, "spk") and hasattr(model.spk, "weight"):
+        tgt_spks = {int(it.get("speaker", lab.ME)) for it in target_items}
+        rep_spks = {int(it.get("speaker", lab.MALE)) for it in replay_items}
+        if lab.ME in tgt_spks and lab.ME not in rep_spks and model.spk.weight.shape[0] > max(lab.ME, lab.MALE):
+            with torch.no_grad():
+                model.spk.weight[lab.ME].copy_(model.spk.weight[lab.MALE])
     wrapped: List[str] = []
     if use_lora:
         wrapped = attach_lora(model, r=lora_r, alpha=lora_alpha, targets=lora_targets, freeze_base=freeze_base)
+        # Always keep speaker embeddings trainable so a new target voice (e.g. ME=6) can lock cleanly
+        if hasattr(model, "spk"):
+            for p in model.spk.parameters():
+                p.requires_grad_(True)
 
     monitor = AutoAbortMonitor(
         patience=patience,

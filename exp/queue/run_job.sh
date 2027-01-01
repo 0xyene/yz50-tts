@@ -31,13 +31,22 @@ if [ $FRESH = 1 ]; then
     voice)    up "$Q/pretrain/out/big_nat/big_nat.pt" /content/in/pre.pt; up "$Q/voice.tar" /content/in/voice.tar ;;
     v4_voice)      up "$HOME/yz50-tts-runs/me_raw.tar" /content/me_raw.tar ;;
     v4_stage1_fix) up "$HOME/yz50-tts-runs/v4_data_121h.tar" /content/v4_data_121h.tar ;;
+    v4_posttrain)  up "$Q/v4_stage1_fix/out/v4_stage1/ar_vae2_fixed_mix.pt" /content/base.pt
+                   up "$HOME/yz50-tts-runs/v4_data_121h.tar" /content/v4_data_121h.tar
+                   up "$Q/v4_voice/out/me_real_audiovae2/me_real_0000.npz" /content/me_real_0000.npz
+                   up "$HOME/yz50-tts-runs/me_raw.tar" /content/me_raw.tar ;;
   esac
   prev=$(ls -t "$L/out.tar" "$L/out_small.tar" 2>/dev/null | head -1)
   [ -n "$prev" ] && { log "resuming from $(basename $prev)"; up "$prev" /content/in_out.tar; }
-  # 3
-  printf '%s\n' '%%bash' "cd /content && rm -rf repo && git clone -q -b v2 https://github.com/0xyene/yz50-tts repo && HOURS=$HOURS bash repo/exp/queue/job_$JOB.sh > /content/job.log 2>&1" \
-    | nohup $C exec -s $S --timeout 0 > "$L/exec.out" 2>&1 &
-  log "job $JOB started (limit ${HOURS} h)"; sleep 120
+  # 3 (with WebSocket-drop retry guard: verify /content/STATUS appears within 30s)
+  for attempt in 1 2 3; do
+    printf '%s\n' '%%bash' "cd /content && rm -rf repo && git clone -q -b v2 https://github.com/0xyene/yz50-tts repo && HOURS=$HOURS bash repo/exp/queue/job_$JOB.sh > /content/job.log 2>&1" \
+      | nohup $C exec -s $S --timeout 0 > "$L/exec.out" 2>&1 &
+    sleep 25
+    pull /content/STATUS "$L/STATUS" && break
+    log "exec launch attempt $attempt did not create STATUS — retrying"
+  done
+  log "job $JOB started (limit ${HOURS} h)"; sleep 95
 fi
 # 4
 miss=0
