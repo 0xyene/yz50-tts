@@ -59,9 +59,17 @@ def main() -> int:
     ap.add_argument('--out', required=True)
     ap.add_argument('--me_raw', required=True)
     ap.add_argument('--ckpts', nargs='+', required=True, help='name=path pairs')
+    ap.add_argument('--spk_map', nargs='*', default=[], help='optional name=speaker_id overrides (default ME=6)')
+    ap.add_argument('--temp', type=float, default=0.5)
+    ap.add_argument('--n_steps', type=int, default=24)
     ap.add_argument('--n_sent', type=int, default=99)
     ap.add_argument('--device', default='cuda')
     a = ap.parse_args()
+
+    spk_overrides = {}
+    for kv in a.spk_map:
+        k, v = kv.split('=', 1)
+        spk_overrides[k] = int(v)
 
     ref = timbre.load_reference(a.me_raw)
     judge = Judge(a.device, 'large-v3', print)
@@ -74,18 +82,21 @@ def main() -> int:
         if not os.path.exists(path) or os.path.abspath(path) in seen_paths:
             continue
         seen_paths.add(os.path.abspath(path))
+        spk_id = spk_overrides.get(name, lab.ME)
         model, norm = load_run(path, a.device)
-        synth = Synth(model.c.kind, norm, a.device, feat=model.c.feat, n_steps=16)
-        res = score(model, synth, judge, a.device, a.n_sent, lab.ME, 2.0, a.out, name, split='pick', timbre_ref=ref)
-        wavs = synth(model, DEMO_PROMPTS, lab.ME, cfg_scale=2.0, seed=42)
+        synth = Synth(model.c.kind, norm, a.device, feat=model.c.feat, n_steps=a.n_steps)
+        res = score(model, synth, judge, a.device, a.n_sent, spk_id, 2.0, a.out, name, split='pick',
+                    temp=a.temp, timbre_ref=ref if spk_id == lab.ME else None)
+        wavs = synth(model, DEMO_PROMPTS, spk_id, cfg_scale=2.0, seed=42, temp=a.temp)
         for i, w in enumerate(wavs):
             lab.save_wav(os.path.join(a.out, 'wav', f'{name}_demo_{i}.wav'), w, synth.sr)
-        sim = _speaker_sim(wavs, synth.sr, a.me_raw)
+        sim = _speaker_sim(wavs, synth.sr, a.me_raw) if spk_id == lab.ME else float('nan')
         res['voice_sim_centroid'] = sim
+        res['speaker'] = spk_id
         summary[name] = res
         tz = res.get('timbre_z', float('nan'))
         print(
-            f"[{name}] WER={res['wer']*100:.1f}% CER={res['cer']*100:.1f}% "
+            f"[{name}] spk={spk_id} WER={res['wer']*100:.1f}% CER={res['cer']*100:.1f}% "
             f"UTMOS={res['utmos']:.2f} pauses={res['pauses']:.2f} cps={res['cps']:.1f} "
             f"timbre_z={tz:.2f} voice_sim={sim:.3f}",
             flush=True,
