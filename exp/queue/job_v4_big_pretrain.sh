@@ -45,18 +45,40 @@ for rname, dest in [
 "
   echo "Synth shards: $(ls /content/big_data/synth/*.npz | wc -l) | Real shards: $(ls /content/big_data/real/*.npz | wc -l)"
 
-  echo "=== [2/3] Train 131.8M ARFlowTTS (medium, bf16, compile, batch_seconds=480, 10000 steps = 1330h) ==="
+  echo "=== [2/3] Train 131.8M ARFlowTTS (medium, bf16, async prefetch, batch_seconds=480, 10000 steps = 1333h) ==="
+  # Live background milestone uploader: pushes every saved step checkpoint straight to HF cache
+  (
+    seen=""
+    while true; do
+      sleep 300
+      for p in "$OUT/ckpts"/ar_vae2_medium_420h_step*.pt; do
+        [ -f "$p" ] || continue
+        bn=$(basename "$p")
+        case "$seen" in *"$bn"*) continue ;; esac
+        python -u -c "
+from huggingface_hub import HfApi
+HfApi().upload_file(path_or_fileobj=\"$p\", path_in_repo=\"ckpt/milestones/$bn\", repo_id=\"oxyene/yz50-v4-cache\", repo_type=\"dataset\")
+print(\"[bg-sync] uploaded ckpt/milestones/$bn\")
+" && seen="$seen $bn" || true
+      done
+    done
+  ) &
+  SYNC_PID=$!
+  trap "kill $SYNC_PID 2>/dev/null || true" EXIT
+
   python -u exp/lab_v4_codec.py \
     --run ar_vae2_medium_420h \
     --model ar_flow --preset medium --feat audiovae2 \
     --shard_dir /content/big_data/synth --issai_dir /content/big_data/real --real_frac 0.45 \
-    --separate_real_speakers --compile \
+    --separate_real_speakers \
     --opt normuon --steps 10000 --batch_seconds 480 --warmup 400 --decay_frac 0.2 \
     --input_noise 0.05 --patch 2 --ctc_upsample 2 --stop_pos_weight 5.0 \
     --canon --mhc_lanes 4 --backbone_text_drop 0.1 --cond_drop 0.0 \
     --flow_repeats 4 --ctc_weight 0.1 --n_steps 24 --temp 0.5 \
     --eval_every 1000 --eval_wer_every 2000 --save_every 2000 \
     --split pick --score 99 --samples --out "$OUT"
+
+  kill $SYNC_PID 2>/dev/null || true
 
   echo "=== [3/3] Upload final 131.8M checkpoint + results to oxyene/yz50-v4-cache ==="
   python -u -c "

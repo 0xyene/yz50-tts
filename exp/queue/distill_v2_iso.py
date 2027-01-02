@@ -91,10 +91,12 @@ def step_clone(a: argparse.Namespace) -> None:
 
 def step_filter(a: argparse.Namespace) -> None:
     import soundfile as sf
+    import lab
     from exp import timbre as T
     from pipeline import core, distill_v2 as D
     from pipeline.core import SR, median_f0, resample
 
+    lab.preload_cuda_libs()
     items = json.load(open(os.path.join(a.out, 'prompts.json'), encoding='utf-8'))
     raw_dir = os.path.join(a.out, 'raw_wav')
     clips, _ = D.load_me_raw(a.me)
