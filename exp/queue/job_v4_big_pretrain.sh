@@ -45,7 +45,13 @@ for rname, dest in [
 "
   echo "Synth shards: $(ls /content/big_data/synth/*.npz | wc -l) | Real shards: $(ls /content/big_data/real/*.npz | wc -l)"
 
-  echo "=== [2/3] Train 131.8M ARFlowTTS (medium, bf16, async prefetch, batch_seconds=480, 10000 steps = 1333h) ==="
+  VRAM_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | tr -d " ")
+  if [ "${VRAM_MB:-0}" -ge 40000 ]; then
+    BS=480; STEPS=10000; EV=1000; WEV=2000; SV=2000
+  else
+    BS=240; STEPS=20000; EV=2000; WEV=4000; SV=4000
+  fi
+  echo "=== [2/3] Train 131.8M ARFlowTTS (medium, bf16, VRAM=${VRAM_MB}MB, BS=${BS}s x ${STEPS} steps = 1333h) ==="
   # Live background milestone uploader: pushes every saved step checkpoint straight to HF cache
   (
     seen=""
@@ -71,11 +77,11 @@ print(\"[bg-sync] uploaded ckpt/milestones/$bn\")
     --model ar_flow --preset medium --feat audiovae2 \
     --shard_dir /content/big_data/synth --issai_dir /content/big_data/real --real_frac 0.45 \
     --separate_real_speakers \
-    --opt normuon --steps 10000 --batch_seconds 480 --warmup 400 --decay_frac 0.2 \
+    --opt normuon --steps "$STEPS" --batch_seconds "$BS" --warmup 400 --decay_frac 0.2 \
     --input_noise 0.05 --patch 2 --ctc_upsample 2 --stop_pos_weight 5.0 \
     --canon --mhc_lanes 4 --backbone_text_drop 0.1 --cond_drop 0.0 \
     --flow_repeats 4 --ctc_weight 0.1 --n_steps 24 --temp 0.5 \
-    --eval_every 1000 --eval_wer_every 2000 --save_every 2000 \
+    --eval_every "$EV" --eval_wer_every "$WEV" --save_every "$SV" \
     --split pick --score 99 --samples --out "$OUT"
 
   kill $SYNC_PID 2>/dev/null || true
