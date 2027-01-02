@@ -171,7 +171,10 @@ def step_encode(a: argparse.Namespace) -> None:
     rows = D.DistillV2Writer._lines(os.path.join(a.out, 'metadata.jsonl'))
     wavs, tids, spks = [], [], []
     for r in rows:
-        wp = os.path.join(a.out, r.get('file') or f"wav/{r['key']}.wav")
+        rel = r.get('wav') or r.get('file') or f"wav/{r['key']}.wav"
+        wp = rel if os.path.isabs(rel) else os.path.join(a.out, rel)
+        if not os.path.exists(wp):
+            wp = os.path.join(a.out, 'wav', os.path.basename(rel))
         if not os.path.exists(wp):
             continue
         ids = encode_text(r['text'])
